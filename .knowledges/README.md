@@ -1,18 +1,21 @@
 # Secret Plugable Adaptor
 
-Library + CLI Go untuk berinteraksi dengan secret manager apa pun (Google Secret
-Manager, HashiCorp Vault, custom vault-manager) melalui satu kontrak adaptor yang
-tipis. Core tidak bergantung pada framework maupun SDK backend mana pun; nilai
-secret hidup di memori terkunci (locked RAM), tidak pernah terekspos sebagai
-string, tidak pernah ditulis ke disk/swap, dan operasi enkripsi/dekripsi dijalankan
-di dalam wilayah memori terisolasi. Rotasi bisa dipicu cron (push) maupun notifikasi
-native dari backend (pull).
+**Module Go** (library; CLI opsional sebagai kit) yang menjadi lapisan tunggal
+antara aplikasi dan secret manager pihak ketiga (Google Secret Manager,
+HashiCorp Vault, custom vault-manager) melalui kontrak general adaptor yang
+tipis. **BE tidak pernah melihat plaintext atau kunci**: konsumensi hanya
+lewat operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/
+`Verify`, gaya KMS) atau `Execute` yang menjalankan `OpAdaptor` di dalam
+enclave — locked RAM, fail-closed, wipe otomatis. Relay/sync antar-vault
+berjalan ciphertext murni tanpa membuka enclave. Kunci milik integrator via
+`KeyProvider` — hub tidak pernah membaca env.
 
 ## How to read
 
-- `roadmap/`: milestone dan arah pengembangan (M1–M5).
-- `features/secret-plugable-adaptor/`: PRD utama + detail plan implementasi.
-- `docs/`: dokumen umum (placeholder untuk saat ini).
+- `roadmap/`: milestone dan arah pengembangan (M1–M6).
+- `features/secret-plugable-adaptor/`: PRD utama, detail plan, crypto & capacity.
+- `docs/`: panduan — how-to-make-vault-adapter, how-to-make-module-adapter, glossary.
+- `decisions/`: decision history append-only (DEC-*).
 
-Tambahkan `map.json` di folder ini untuk mengatur label dan urutan menu tanpa
-memindahkan file. Lihat skill `knl-view` untuk format lengkap.
+Tambahkan/ubah `map.json` di folder ini untuk mengatur label dan urutan menu
+tanpa memindahkan file. Lihat skill `knl-view` untuk format lengkap.

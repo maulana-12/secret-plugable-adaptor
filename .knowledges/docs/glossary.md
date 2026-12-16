@@ -1,0 +1,27 @@
+# Glossary
+
+Istilah yang dipakai di seluruh dokumen. Sumber kebenaran definisi: PRD +
+detail-plan; decision history untuk keputusan di baliknya.
+
+| Istilah | Definisi |
+|---|---|
+| **Hub** | Core library (`secret/`) — penjaga secret + sandbox eksekusi generik. Enkripsi/isolasi/rotasi monopoli hub. |
+| **Enclave** | Wilayah memori terisolasi di dalam hub tempat plaintext hidup sesaat (open/seal/op). |
+| **Envelope (`spa1`)** | Format ciphertext milik hub: `keyid:dekwrap:nonce:ct:tag`. Backend hanya menyimpan blob ini. |
+| **AAD** | Additional Authenticated Data — di-bind ke `key` (bukan adaptor): transplant lintas key ditolak; relay lintas backend untuk key yang sama sah. |
+| **Vault adaptor** | Peran adaptor yang menghubungkan hub ↔ backend secret. Wajib `Name`+`Get` (ciphertext); opsional `Watcher`/`Versioner`/`Writer`/`Rotator`. Dibuat pihak ketiga. |
+| **Module adaptor (`OpAdaptor`)** | Peran adaptor yang mengeksekusi operasi berbentuk bisnis di dalam enclave scope — satu-satunya kode eksternal yang melihat plaintext. Dibuat pihak ketiga/BE. |
+| **`CryptoAdaptor`** | Capability untuk kebutuhan envelope hub sendiri: `WrapDEK`/`UnwrapDEK`/`KDF` (Argon2id, KMS, RSA-wrap). Bukan layanan kripto aplikasi. |
+| **`Execute`** | Jalur konsumensi operasi bisnis: `hub.Execute(ctx, ref, op, in)` — open → `OpAdaptor.Run` di enclave → wipe → hasil jadi ke BE. |
+| **Operasi kripto generik** | Bawaan hub, gaya KMS: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`. BE tukar data; kunci tidak pernah keluar. |
+| **Relay** | `hub.Relay(from, to)` — pindahkan ciphertext antar adaptor tanpa dekripsi (sync antar-vault, migrasi, backup). Zero-plaintext. |
+| **Cache isolat** | Cache ciphertext + metadata di heap (TTL+LRU, bounded). Plaintext tidak pernah di-cache. |
+| **Spot** | Klaim kapasitas (RAM slot + antrian worker) sebelum kerja crypto: `Claim` (blocking) / `TryClaim` (fail-fast) / `Release`. |
+| **Keyring / rewrap** | Kumpulan kunci envelope: satu `primary` (seal) + `retired[]` (open). Rewrap = rotasi kunci 3 fase (dual-read → reencrypt → retire). |
+| **Transition period** | Window dual-read saat rotasi kunci. Policy per kelas: `immediate` (hard cut) atau `duration T`; precedence ref > adaptor > global. |
+| **`KeyProvider`** | Kontrak sumber kunci envelope — milik integrator (keyfile/KMS mereka). Hub tidak pernah membaca env. |
+| **Locked buffer** | Alokasi via `mmap+mlock` di luar heap Go: guard pages, canary, `MADV_DONTDUMP`, wipe anti-optimisasi. Fail-closed saat mlock gagal. |
+| **Fail-closed** | Kegagalan mekanisme keamanan menghasilkan error (bukan fallback diam-diam): mlock gagal, budget RAM penuh, AAD mismatch. |
+| **Ref** | Alamat secret: `{Adaptor, Key, Version}`; `Adaptor` kosong = default adaptor. |
+| **Conformance kit** | `adaptortest` — test suite untuk memverifikasi adaptor pihak ketiga terhadap kontrak, tanpa kredensial produksi. |
+| **General adaptor** | Prinsip: hub mendefinisikan kontrak, tidak membuat implementasi. Semua adaptor dibuat pihak ketiga. |

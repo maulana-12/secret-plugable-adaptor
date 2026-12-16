@@ -10,16 +10,19 @@ ketiga (Google Secret Manager, HashiCorp Vault, atau custom vault-manager)
 melalui kontrak adaptor yang sangat kecil
 ("how to get" dan, opsional, "how to notice rotate").
 
-Tiga janji utama:
+Empat janji utama:
 
 1. **Pluggable & bebas framework** — tambah adaptor = buat satu package baru,
    core tidak pernah diubah. Core 100% stdlib Go.
-2. **Isolasi RAM** — secret hanya hidup di memori terkunci (locked RAM):
-   tidak swap, tidak core-dump, tidak pernah jadi `string`, dan enc/dec
-   dijalankan di dalam wilayah memori yang diisolasi.
+2. **Isolasi RAM & BE zero-plaintext** — secret hanya hidup di memori
+   terkunci (locked RAM): tidak swap, tidak core-dump, tidak pernah jadi
+   `string`; BE tidak pernah menerima plaintext/kunci — konsumensi lewat
+   operasi kripto generik bawaan atau `Execute` (OpAdaptor).
 3. **Cache isolat, ciphertext-only** — panggilan ke vault pihak ketiga
    dikurangi cache ciphertext di heap (TTL+LRU); plaintext tidak pernah
    di-cache.
+4. **Relay zero-plaintext** — sync/migrasi/backup antar adaptor berjalan
+   tanpa membuka enclave sama sekali.
 
 ## 2. Masalah
 
@@ -122,14 +125,16 @@ pun. Di jalur ini lubang plaintext tidak pernah dibuka — hub murni router
 terenkripsi (DEC-20261216-132500).
 
 **Scope & tanggung jawab** — hub adalah penjaga secret + sandbox eksekusi
-generik: enkripsi, isolasi, rotasi, dan menjalankan `OpAdaptor` di dalam
-enclave. BE **tidak pernah menerima plaintext** — konsumensi hanya lewat
-`Execute` yang mengembalikan hasil jadi. Hub tidak mengenal arti operasi
-(buffer masuk/keluar opaque) dan tidak ada mekanisme (hook/telemetry) bagi
-kami untuk mengetahui apa yang dilakukan op di dalam scope; event hanya
-metadata ref+versi. Plaintext hanya ter-expose ke kode op adaptor di dalam
-scope — satu-satunya pihak yang berhak, karena merekalah yang menghitung
-hasil untuk BE (trust boundary op adaptor dijelaskan di §8).
+generik: enkripsi, isolasi, rotasi, operasi kripto generik bawaan, dan
+menjalankan `OpAdaptor` di dalam enclave. BE **tidak pernah menerima
+plaintext atau kunci** — konsumensi hanya lewat operasi kripto generik
+(`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`, gaya KMS: BE tukar data) atau
+`Execute` (OpAdaptor) — keduanya mengembalikan hasil jadi. Hub tidak mengenal
+arti operasi bisnis (buffer masuk/keluar opaque) dan tidak ada mekanisme
+(hook/telemetry) bagi kami untuk mengetahui apa yang dilakukan op di dalam
+scope; event hanya metadata ref+versi. Plaintext hanya ter-expose ke kode op
+adaptor di dalam scope — satu-satunya pihak eksternal yang berhak, karena
+merekalah yang menghitung hasil untuk BE (trust boundary dijelaskan di §8).
 
 ## 6. Kontrak Adaptor (ringkas)
 
@@ -155,13 +160,20 @@ type Writer interface {
     Put(ctx context.Context, ref Ref, value *Buffer) error
 }
 
-// PERAN MODULE ADAPTOR — satu-satunya pihak yang melihat plaintext,
-// di dalam scope eksekusi hub. BE hanya menerima hasil jadi.
+// PERAN MODULE ADAPTOR — satu-satunya pihak eksternal yang melihat
+// plaintext, di dalam scope eksekusi hub. BE hanya menerima hasil jadi.
 type OpAdaptor interface {
     Name() string
-    Run(ctx context.Context, plain *Buffer, in *Buffer) (*Buffer, error)
+    // plain: plaintext di locked buffer (baca via plain.Reveal, scoped).
+    // in: input non-secret dari BE; return: hasil jadi (bukan plaintext mentah).
+    Run(ctx context.Context, plain *Buffer, in []byte) ([]byte, error)
 }
 ```
+
+**Operasi kripto generik bawaan** — banyak konsumsi tidak butuh op adaptor
+sama sekali: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` adalah fungsi hub
+sendiri (gaya KMS — BE tukar data, kunci tidak pernah keluar dari enclave).
+Op adaptor dipakai untuk operasi berbentuk bisnis yang tidak kita kenal.
 
 Capability dideteksi dengan type assertion saat `Register`. Tidak ada adaptor
 yang dipaksa mengimplementasikan semuanya. Jika manager melakukan rotate mandiri
@@ -202,11 +214,12 @@ yang harus eksplisit di config (lihat §7).
 5. **Wipe** — `Destroy()` mengosongkan halaman (pola anti-optimisasi
    compiler) lalu `munmap`; `runtime.SetFinalizer` sebagai jaring pengaman,
    bukan pengganti wipe eksplisit.
-6. **BE tidak pernah menerima plaintext** — tidak ada `Get`/`Reveal` publik
-   dan `*Secret` tidak diekspor; konsumensi hanya `hub.Execute` yang
-   menjalankan `OpAdaptor` di dalam enclave scope: buffer locked, tanpa
-   salinan heap, wipe otomatis setelah op selesai (juga saat panic). Hasil
-   jadi yang kembali ke BE.
+6. **BE tidak pernah menerima plaintext atau kunci** — tidak ada `Get`/
+   `Reveal` publik dan `*Secret` tidak diekspor; konsumensi hanya dua jalur:
+   operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`)
+   dan `hub.Execute` (`OpAdaptor` di dalam enclave scope) — buffer locked,
+   tanpa salinan heap, wipe otomatis setelah selesai (juga saat panic).
+   Hasil jadi yang kembali ke BE.
 7. **Envelope di tangan Hub, bukan adaptor** — enc/dec adalah monopoli core.
    Sebelum `Put`, Hub men-Seal nilai di enclave; adaptor/SDK backend hanya
    memindahkan ciphertext. Sesudah `Get`, Hub men-Open di enclave dan
@@ -275,13 +288,27 @@ yang harus eksplisit di config (lihat §7).
     identik (CLI tidak punya logika rotasi sendiri).
 13. Repo tidak memuat adaptor produksi apa pun — hanya fake adaptor +
     conformance kit; seluruh module bebas SDK pihak ketiga.
-14. Tidak ada path publik ke plaintext: `Execute` mengembalikan hanya hasil;
-    plaintext hanya tersedia di dalam `OpAdaptor.Run` (fake op membuktikan);
-    `Subscribe` hanya metadata.
+14. Tidak ada path publik ke plaintext/kunci: `Execute` dan operasi generik
+    bawaan mengembalikan hanya hasil; plaintext hanya tersedia di dalam
+    `OpAdaptor.Run` (fake op membuktikan); `Subscribe` hanya metadata.
 15. Relay antar adaptor berjalan tanpa membuka enclave (zero-plaintext);
     transplant ciphertext lintas key ditolak (AAD key-bound).
 
-## 10. Pertanyaan Terbuka
+## 10. Target Non-Fungsional (v1)
+
+Target pengukuran — divalidasi benchmark di M5, **bukan jaminan**:
+
+| Aspek | Target v1 | Cara ukur |
+|---|---|---|
+| Latency `Execute` (cache hit, op trivial) | overhead hub p50 < 1 ms, p99 < 10 ms | benchmark + expvar |
+| Latency `Execute` (cache miss) | p99 ≤ vault RTT + 50 ms | fake-RTT benchmark |
+| Latency operasi generik | p50 < 0,5 ms | benchmark |
+| Throughput | ≥ 5.000 op/s per instance (op trivial, 4 worker) | load test |
+| Memori | locked ≤ ceiling 75% MemAvailable; ciphertext cache ≤ `max_entries` × ukuran rata-rata | runtime stats + test |
+| Startup | hub siap < 300 ms (tanpa network call) | benchmark |
+| Ukuran binary CLI | < 15 MB static | build check |
+
+## 11. Pertanyaan Terbuka
 
 - Format config: JSON (stdlib) disepakati v1 — apakah perlu dukungan YAML nanti?
 - Apakah `rotate` perlu konsep "grace period" (versi lama masih valid N menit

@@ -20,8 +20,15 @@
       "order": 3,
       "meta": "Dokumen umum",
       "docs": {
-        "how-to-make-vault-adapter.md": { "title": "How to: Vault Adapter", "order": 1 }
+        "how-to-make-vault-adapter.md": { "title": "How to: Vault Adapter", "order": 1 },
+        "how-to-make-module-adapter.md": { "title": "How to: Module Adapter", "order": 2 },
+        "glossary.md": { "title": "Glossary", "order": 3 }
       }
+    },
+    "decisions": {
+      "title": "Decisions",
+      "order": 4,
+      "meta": "Decision history append-only (DEC-*)"
     }
   }
 }

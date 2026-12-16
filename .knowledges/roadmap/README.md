@@ -23,6 +23,8 @@ ciphertext; core bebas SDK backend (test dependency rule).
 ## M2 — Rotasi Push (Modul + CLI Opsional)
 
 - Capability `Writer`/`Rotator`, `Generator` (crypto/rand).
+- Operasi kripto generik bawaan: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`
+  (KMS-style — BE tukar data, kunci tidak keluar dari enclave).
 - API modul `hub.Rotate(ctx, ref, gen)` sebagai jalur utama trigger manual;
   CLI opsional = kit (`cli` package + main contoh) yang dirakit BE dengan
   adaptor pilihan mereka — wrapper tipis, tanpa logika sendiri; rotate
@@ -67,6 +69,8 @@ read-only) selesai.
   contoh `examples/cron-rotate` (systemd timer), security review internal,
   dokumen batas GC (kejujuran soal salinan), prosedur break-glass (policy
   `plaintext` per-ref) + setup keyfile kunci envelope.
+- Benchmark target NFR (PRD §10): latency/throughput/memori/startup
+  terukur dan ter-catat.
 
 **Exit criteria**: checklist acceptance criteria PRD §9 terpenuhi semua.
 

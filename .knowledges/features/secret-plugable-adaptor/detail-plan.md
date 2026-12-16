@@ -65,8 +65,15 @@ func (h *Hub) Register(a Adaptor) error       // peran vault; duplikat nama -> e
 func (h *Hub) RegisterOp(o OpAdaptor) error   // peran module adaptor; duplikat -> error
 func (h *Hub) SetDefault(name string) error   // tidak terdaftar -> error
 func (h *Hub) Default() string
-func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in *Buffer) (*Buffer, error)
-          // SATU-SATUNYA jalur konsumensi BE: open -> op.Run di enclave -> wipe -> hasil
+func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in []byte) ([]byte, error)
+          // jalur konsumensi operasi bisnis: open -> OpAdaptor.Run di enclave -> wipe -> hasil
+// Operasi kripto generik BAWAAN (fungsi hub sendiri, gaya KMS):
+// BE tukar data - kunci tidak pernah keluar dari enclave.
+func (h *Hub) Encrypt(ctx context.Context, ref Ref, plaintext []byte) ([]byte, error)
+func (h *Hub) Decrypt(ctx context.Context, ref Ref, ciphertext []byte) ([]byte, error)
+func (h *Hub) Sign(ctx context.Context, ref Ref, data []byte) ([]byte, error)
+func (h *Hub) HMAC(ctx context.Context, ref Ref, data []byte) ([]byte, error)
+func (h *Hub) Verify(ctx context.Context, ref Ref, candidate []byte) (bool, error)
 func (h *Hub) Refresh(ctx context.Context, ref Ref) (changed bool, err error) // paksa re-pull cache
 func (h *Hub) Subscribe(ref Ref, fn func(Event)) (unsubscribe func()) // metadata saja, tanpa nilai
 func (h *Hub) Notify(ctx context.Context, ref Ref, newVersion string) error
@@ -115,6 +122,12 @@ terkunci. Setelah `Run` return (atau panic), hub wipe region: menahan
 referensi di luar scope = membaca data yang sudah dihancurkan (fail-closed).
 Op yang mengembalikan plaintext mentah = pelanggaran kontrak adapter
 (terdeteksi review/conformance) — BE hanya berhak menerima hasil jadi.
+
+**API `Buffer` untuk penulis OpAdaptor:** `plain.Reveal(func(raw []byte)
+error) error` — akses scoped ke plaintext (zero-copy ke heap seminimal
+mungkin). `Buffer` ber-plaintext hanya pernah ada di dalam `Run`; hub tidak
+pernah menyerahkannya ke pemanggil BE. `secret.NewBuffer(b)` menyalin bytes
+ke locked memori dan meng-wipe asalnya (untuk `Writer.Put`).
 
 **Posisi: module dulu, CLI opsional.** Semua kemampuan (`Execute`,
 `Refresh`, `Rotate`, `Subscribe`, `Claim`) hidup di API modul — aplikasi

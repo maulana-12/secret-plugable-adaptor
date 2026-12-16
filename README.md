@@ -25,9 +25,13 @@ kontraknya dua method:
 ```go
 type Adaptor interface {
     Name() string
-    Get(ctx context.Context, ref Ref) (*Secret, error) // "how to get"
+    Get(ctx context.Context, ref Ref) ([]byte, error) // "how to get": ciphertext envelope
 }
 ```
+
+Untuk operasi berbentuk bisnis ada peran kedua: `OpAdaptor` (`Name` + `Run`)
+— satu-satunya kode yang melihat plaintext, dijalankan hub di dalam enclave;
+BE hanya menerima hasil jadi.
 
 Kemampuan lain bersifat opsional dan dideteksi otomatis (capability interface):
 
@@ -47,7 +51,7 @@ secret hanya lewat operasi — plaintext hanya hidup di enclave untuk kode
 op adaptor:
 
 ```go
-mac, _ := hub.Execute(ctx, ref, "hmac-sha256", data) // BE terima hasil jadi
+mac, _ := hub.HMAC(ctx, ref, data) // BE terima hasil jadi; kunci tetap di enclave
 ```
 
 ## Yang lain di balik itu
@@ -59,7 +63,8 @@ mac, _ := hub.Execute(ctx, ref, "hmac-sha256", data) // BE terima hasil jadi
 | Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima Event (metadata); ambil hasil terbaru via `Execute` |
 | Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
 | Relay passthrough | `hub.Relay(from, to)` memindahkan ciphertext antar adaptor tanpa dekripsi — sync antar-vault, migrasi, backup: zero-plaintext |
-| Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke ref; kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
+| Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke key (transplant lintas key ditolak, relay lintas backend sah); kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
+| Kripto sebagai layanan | `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` bawaan hub (gaya KMS) — BE tukar data, kunci tidak pernah keluar; operasi berbentuk bisnis = `OpAdaptor` |
 | Kapasitas | budget RAM `≤ 75% × MemAvailable` (fail-closed), worker pool + queue dengan coalescing, Spot API (`Claim`/`TryClaim`) untuk BE yang menunggu atau fail-fast |
 | Kripto pluggable | capability `CryptoAdaptor` (Argon2id, RSA-wrap, KMS — dibuat pihak ketiga) — core tetap hanya AES-256-GCM + HKDF dari stdlib |
 
