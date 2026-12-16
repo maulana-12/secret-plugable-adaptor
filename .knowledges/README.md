@@ -19,3 +19,4 @@ berjalan ciphertext murni tanpa membuka enclave. Kunci milik integrator via
 
 Tambahkan/ubah `map.json` di folder ini untuk mengatur label dan urutan menu
 tanpa memindahkan file. Lihat skill `knl-view` untuk format lengkap.
+- `project-profile.md` — Tier 0 Project Profile & Principles Constitution.

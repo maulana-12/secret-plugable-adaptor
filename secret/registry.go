@@ -1,0 +1,140 @@
+package secret
+
+import "sync"
+
+// capabilitySet holds the optional adaptor capabilities detected once at
+// registration time via type assertion. Adding a capability to an
+// adaptor never changes the core: one interface, one assertion.
+type capabilitySet struct {
+	watcher   Watcher
+	versioner Versioner
+	writer    Writer
+	rotator   Rotator
+	crypto    CryptoAdaptor
+}
+
+// registry is the single, thread-safe adaptor registry of the Hub. It
+// enforces unique names for both roles (vault and module) and keeps the
+// default adaptor used when Ref.Adaptor is empty.
+type registry struct {
+	mu          sync.RWMutex
+	adaptors    map[string]Adaptor
+	ops         map[string]OpAdaptor
+	capsets     map[string]capabilitySet
+	defaultName string
+}
+
+func newRegistry() *registry {
+	return &registry{
+		adaptors: make(map[string]Adaptor),
+		ops:      make(map[string]OpAdaptor),
+		capsets:  make(map[string]capabilitySet),
+	}
+}
+
+// register stores a vault adaptor and detects its optional capabilities
+// exactly once. Duplicate names are rejected.
+func (r *registry) register(a Adaptor) error {
+	name := a.Name()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.adaptors[name]; exists {
+		return ErrDuplicateAdaptor
+	}
+	r.adaptors[name] = a
+	r.capsets[name] = detectCapabilities(a)
+	return nil
+}
+
+// registerOp stores an operation adaptor. Duplicate names are rejected.
+func (r *registry) registerOp(o OpAdaptor) error {
+	name := o.Name()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.ops[name]; exists {
+		return ErrDuplicateOp
+	}
+	r.ops[name] = o
+	return nil
+}
+
+// setDefault marks a registered adaptor as the default used when
+// Ref.Adaptor is empty. Unknown names are rejected.
+func (r *registry) setDefault(name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.adaptors[name]; !ok {
+		return ErrAdaptorNotFound
+	}
+	r.defaultName = name
+	return nil
+}
+
+// Default reports the configured default adaptor name, empty when none.
+func (r *registry) Default() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.defaultName
+}
+
+// resolve maps a Ref onto a registered adaptor: an empty Ref.Adaptor
+// falls back to the default, failing with ErrNoDefaultAdaptor when none
+// was configured and with ErrAdaptorNotFound for unknown names.
+func (r *registry) resolve(ref Ref) (Adaptor, error) {
+	name := ref.Adaptor
+	if name == "" {
+		name = r.Default()
+		if name == "" {
+			return nil, ErrNoDefaultAdaptor
+		}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	a, ok := r.adaptors[name]
+	if !ok {
+		return nil, ErrAdaptorNotFound
+	}
+	return a, nil
+}
+
+// resolveOp looks up an operation adaptor by registry name.
+func (r *registry) resolveOp(name string) (OpAdaptor, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	o, ok := r.ops[name]
+	if !ok {
+		return nil, ErrOpNotFound
+	}
+	return o, nil
+}
+
+// capabilitiesFor returns the capability set detected for a registered
+// adaptor.
+func (r *registry) capabilitiesFor(name string) (capabilitySet, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cs, ok := r.capsets[name]
+	return cs, ok
+}
+
+// detectCapabilities performs one-time type-assertion based capability
+// detection. No adaptor is forced to implement every capability.
+func detectCapabilities(a Adaptor) capabilitySet {
+	var cs capabilitySet
+	if w, ok := a.(Watcher); ok {
+		cs.watcher = w
+	}
+	if v, ok := a.(Versioner); ok {
+		cs.versioner = v
+	}
+	if w, ok := a.(Writer); ok {
+		cs.writer = w
+	}
+	if ro, ok := a.(Rotator); ok {
+		cs.rotator = ro
+	}
+	if c, ok := a.(CryptoAdaptor); ok {
+		cs.crypto = c
+	}
+	return cs
+}

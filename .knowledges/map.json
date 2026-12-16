@@ -1,34 +1,62 @@
 {
-  "title": "Secret Plugable Adaptor",
   "sections": {
-    "roadmap": {
-      "title": "Roadmap",
-      "order": 1,
-      "meta": "Milestone M1-M5"
-    },
-    "features": {
-      "title": "Features",
-      "order": 2,
-      "docs": {
-        "prd.md": { "title": "PRD", "order": 1 },
-        "detail-plan.md": { "title": "Detail Plan", "order": 2 },
-        "crypto-and-capacity.md": { "title": "Crypto & Capacity", "order": 3 }
-      }
+    "decisions": {
+      "meta": "Decision history append-only (DEC-*)",
+      "order": 4,
+      "title": "Decisions"
     },
     "docs": {
-      "title": "Docs",
-      "order": 3,
-      "meta": "Dokumen umum",
       "docs": {
-        "how-to-make-vault-adapter.md": { "title": "How to: Vault Adapter", "order": 1 },
-        "how-to-make-module-adapter.md": { "title": "How to: Module Adapter", "order": 2 },
-        "glossary.md": { "title": "Glossary", "order": 3 }
-      }
+        "glossary.md": {
+          "order": 3,
+          "title": "Glossary"
+        },
+        "how-to-make-module-adapter.md": {
+          "order": 2,
+          "title": "How to: Module Adapter"
+        },
+        "how-to-make-vault-adapter.md": {
+          "order": 1,
+          "title": "How to: Vault Adapter"
+        }
+      },
+      "meta": "Dokumen umum",
+      "order": 3,
+      "title": "Docs"
     },
-    "decisions": {
-      "title": "Decisions",
-      "order": 4,
-      "meta": "Decision history append-only (DEC-*)"
+    "features": {
+      "docs": {
+        "crypto-and-capacity.md": {
+          "order": 3,
+          "title": "Crypto & Capacity"
+        },
+        "detail-plan.md": {
+          "order": 2,
+          "title": "Detail Plan"
+        },
+        "prd.md": {
+          "order": 1,
+          "title": "PRD"
+        }
+      },
+      "order": 2,
+      "title": "Features"
+    },
+    "profile": {
+      "docs": {
+        "project-profile.md": {
+          "order": 0,
+          "title": "Project Profile & Constitution"
+        }
+      },
+      "order": 0,
+      "title": "Project Profile"
+    },
+    "roadmap": {
+      "meta": "Milestone M1-M5",
+      "order": 1,
+      "title": "Roadmap"
     }
-  }
+  },
+  "title": "Secret Plugable Adaptor"
 }

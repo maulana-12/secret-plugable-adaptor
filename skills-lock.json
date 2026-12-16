@@ -1,10 +1,35 @@
 {
   "skills": {
+    "api-contracts-and-integrations": {
+      "managedBy": "mcp-studio-profile",
+      "source": "https://github.com/rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "application-security-and-isolation": {
+      "managedBy": "mcp-studio-profile",
+      "source": "https://github.com/rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "architecture-and-config-hygiene": {
+      "managedBy": "mcp-studio-profile",
+      "source": "https://github.com/rachmanzz/skills",
+      "sourceType": "github"
+    },
     "decision-history": {
       "commit": "3588c3b9cc3acc4544041bfd5a6f6b465e91f17a",
       "computedHash": "34a3e2107e254ea0784343dc2b13e82816290c213f31d102bf418bcfd6f60cd9",
       "skillPath": "skills/decision-history/SKILL.md",
       "source": "rachmanzz/decisionskills",
+      "sourceType": "github"
+    },
+    "evidence-led-concurrency-and-delivery": {
+      "managedBy": "mcp-studio-profile",
+      "source": "https://github.com/rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "resilience-and-error-handling": {
+      "managedBy": "mcp-studio-profile",
+      "source": "https://github.com/rachmanzz/skills",
       "sourceType": "github"
     }
   },
