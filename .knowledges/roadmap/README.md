@@ -1,0 +1,78 @@
+# Roadmap
+
+Milestone `secret-plugable-adaptor`. Detail teknis ada di
+`features/secret-plugable-adaptor/detail-plan.md`.
+
+## M1 — Core & Isolasi Memori
+
+- `secret/`: `Ref`, `Event`, `Hub` (Register/SetDefault/Get/Subscribe),
+  cache ciphertext (TTL+LRU — plaintext tidak pernah di-cache), capability
+  detection, resolusi default adaptor, `KeyProvider`.
+- `internal/locked/`: locked buffer (mmap+mlock+guard+canary+MADV_DONTDUMP),
+  `Wipe` anti-optimisasi, fail-closed saat `mlock` gagal, `Enclave` enc/dec.
+- `internal/envelope/`: format `spa1` + AAD `Ref`; Hub men-Seal sebelum `Put`
+  dan men-Open sesudah `Get` — adaptor hanya melihat ciphertext.
+- `*Secret` dengan pola `Reveal` closure, tanpa `String()`.
+
+**Exit criteria**: contoh `examples/basic` jalan dengan fake adaptor; test wipe
+& fail-closed lulus; fake adaptor membuktikan payload yang lewat adalah
+ciphertext; core bebas SDK backend (test dependency rule).
+
+## M2 — Rotasi Push (Modul + CLI Opsional)
+
+- Capability `Writer`/`Rotator`, `Generator` (crypto/rand).
+- API modul `hub.Rotate(ctx, ref, gen)` sebagai jalur utama trigger manual;
+  CLI opsional = wrapper tipis di atas fungsi modul yang sama (tanpa logika
+  sendiri); rotate memperbarui cache + notify subscriber.
+- Keyring kunci: `primary` + `retired[]`, rewrap 3 fase (dual-read →
+  reencrypt → retire), policy `transition: immediate|duration`
+  (precedence ref > adaptor > global).
+- CLI `rotate` (fan-out target, exit-code cron-friendly), `refresh`, `get`,
+  `rewrap` (rotasi kunci envelope tanpa sentuh backend), `doctor`; config
+  JSON; logging tanpa nilai secret.
+
+**Exit criteria**: cron rotate end-to-end dengan fake adaptor; gagal
+per-target → exit 1; `doctor` mendeteksi ulimit `mlock`.
+
+## M3 — Watch & Subscriber
+
+- Capability `Watcher` + polling fallback (`Versioner`), dedupe versi,
+  goroutine per ref, subscriber sync dengan timeout & recover.
+- Invalidasi cache event-driven: notify → re-fetch → replace entry →
+  fan-out subscriber.
+
+**Exit criteria**: perubahan versi backend → subscriber terpanggil dengan
+buffer baru, buffer lama ter-wipe; `go test -race` bersih.
+
+## M4 — Adaptor Bawaan
+
+- `adaptor/gsm` (Get + Pub/Sub notify + Put), `adaptor/hashivault`
+  (Get + polling + Put), `adaptor/customvault` (Get + webhook + Put,
+  contoh server notify stdlib).
+
+**Exit criteria**: integration test bertag untuk masing-masing; dokumen
+"cara buat adaptor" (≤2 method untuk read-only) selesai.
+
+## M5 — Hardening & Dokumentasi
+
+- `RLIMIT_CORE=0` di CLI, audit log, kapasitas memori terkunci dikonfigurasi,
+  contoh `examples/cron-rotate` (systemd timer), security review internal,
+  dokumen batas GC (kejujuran soal salinan), prosedur break-glass (policy
+  `plaintext` per-ref) + setup keyfile kunci envelope.
+
+**Exit criteria**: checklist acceptance criteria PRD §9 terpenuhi semua.
+
+## M6 — Kapasitas, Spot & Crypto Adaptor
+
+- Budget RAM: ceiling `min(config_cap, 0.75 × MemAvailable)` (cache 5
+  detik); alokasi yang melewati ceiling → queue/claim gagal, bukan OOM.
+- Worker pool + queue terbatas: coalesce per ref+versi, prioritas
+  interaktif vs background, background dijeda saat CPU load tinggi.
+- Spot API: `Claim` (menunggu, bounded ctx) / `TryClaim` (fail-fast) /
+  `Release`; release otomatis saat panic/cancel; aging anti-starvation.
+- Capability `CryptoAdaptor` + `crypto/argon2id` (derivasi di dalam Spot);
+  core tetap AES-GCM + HKDF (stdlib) saja; hub tidak membaca env.
+
+**Exit criteria**: simulasi MemAvailable rendah → job diqueue/ditolak
+tanpa OOM; CI guard "core tidak memanggil os.Getenv"; derivasi Argon2
+terhitung dalam budget; contoh BE fail-fast dan wait.

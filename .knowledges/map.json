@@ -1,0 +1,24 @@
+{
+  "title": "Secret Plugable Adaptor",
+  "sections": {
+    "roadmap": {
+      "title": "Roadmap",
+      "order": 1,
+      "meta": "Milestone M1-M5"
+    },
+    "features": {
+      "title": "Features",
+      "order": 2,
+      "docs": {
+        "prd.md": { "title": "PRD", "order": 1 },
+        "detail-plan.md": { "title": "Detail Plan", "order": 2 },
+        "crypto-and-capacity.md": { "title": "Crypto & Capacity", "order": 3 }
+      }
+    },
+    "docs": {
+      "title": "Docs",
+      "order": 3,
+      "meta": "Dokumen umum"
+    }
+  }
+}
