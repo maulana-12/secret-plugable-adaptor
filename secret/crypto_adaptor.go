@@ -131,7 +131,7 @@ func (h *Hub) ClaimedUnwrapDEK(ctx context.Context, ref Ref, wrapped []byte) ([]
 // inside a Spot claim; otherwise the stdlib SHA-256 default applies
 // (keyfile + HKDF posture, no third-party code involved).
 func (h *Hub) deriveDataKey32(ctx context.Context, ref Ref, value []byte) ([]byte, error) {
-	if ca, _, ok := h.cryptoAdaptorFor(ref); ok {
+	if _, _, ok := h.cryptoAdaptorFor(ref); ok {
 		out, err := h.ClaimedKDF(ctx, ref, []byte("spa1:datakey"), value, 32)
 		if err == nil {
 			return out, nil

@@ -18,6 +18,7 @@ type hubConfig struct {
 	maxPayload      int
 	subTimeout      time.Duration
 	plaintextRefs   map[string]struct{}
+	auditLogger     AuditLogger
 }
 
 func defaultHubConfig() hubConfig {

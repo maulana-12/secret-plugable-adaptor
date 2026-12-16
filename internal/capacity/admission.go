@@ -9,8 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
 const (
@@ -25,6 +23,11 @@ const (
 var (
 	// ErrInvalidClaim indicates an invalid capacity claim request (e.g., zero bytes).
 	ErrInvalidClaim = errors.New("capacity: invalid claim request")
+	// ErrCapacityExceeded indicates the locked-RAM budget is exhausted, the
+	// queue is full, high CPU paused background work, or the wait expired.
+	// The hub maps this onto secret.ErrCapacityExceeded at its boundary
+	// (capacity never imports secret: layering is one-directional).
+	ErrCapacityExceeded = errors.New("capacity: locked RAM capacity exceeded")
 	// ErrQueueFull indicates the capacity wait queue has reached MaxQueueDepth.
 	ErrQueueFull = errors.New("capacity: wait queue full")
 	// ErrHighCPULoad indicates background work was deferred due to elevated host CPU load.
@@ -347,7 +350,7 @@ func (l *Ledger) release(n uint64) {
 }
 
 // TryClaim attempts a non-blocking, fail-fast locked-RAM reservation.
-// Returns secret.ErrCapacityExceeded if budget is full, high CPU pauses background work,
+// Returns ErrCapacityExceeded if budget is full, high CPU pauses background work,
 // or earlier priority waiters are already queued.
 func (l *Ledger) TryClaim(ctx context.Context, req ClaimRequest) (*Lease, error) {
 	if err := ctx.Err(); err != nil {
@@ -361,7 +364,7 @@ func (l *Ledger) TryClaim(ctx context.Context, req ClaimRequest) (*Lease, error)
 	snap, err := l.monitor.Snapshot(ctx)
 	if err != nil {
 		l.metrics.recordDeny(prio)
-		return nil, fmt.Errorf("%w: %w", secret.ErrCapacityExceeded, err)
+		return nil, fmt.Errorf("%w: %w", ErrCapacityExceeded, err)
 	}
 	l.metrics.ceilingBytes.Set(int64(snap.CeilingBytes))
 
@@ -375,18 +378,18 @@ func (l *Ledger) TryClaim(ctx context.Context, req ClaimRequest) (*Lease, error)
 
 	if l.pauseBackgroundHighCPU && prio == PriorityBackground && snap.HighCPULoad {
 		l.metrics.recordDeny(prio)
-		return nil, fmt.Errorf("%w: %w", secret.ErrCapacityExceeded, ErrHighCPULoad)
+		return nil, fmt.Errorf("%w: %w", ErrCapacityExceeded, ErrHighCPULoad)
 	}
 
 	if !l.canBypassQueueLocked(prio, l.now()) {
 		l.metrics.recordDeny(prio)
-		return nil, fmt.Errorf("%w: higher-priority or earlier waiters queued", secret.ErrCapacityExceeded)
+		return nil, fmt.Errorf("%w: higher-priority or earlier waiters queued", ErrCapacityExceeded)
 	}
 
 	if !fitsBudget(l.lockedInUse, req.Bytes, snap.CeilingBytes) {
 		l.metrics.recordDeny(prio)
 		return nil, fmt.Errorf("%w: requested %d bytes + in-use %d > ceiling %d",
-			secret.ErrCapacityExceeded, req.Bytes, l.lockedInUse, snap.CeilingBytes)
+			ErrCapacityExceeded, req.Bytes, l.lockedInUse, snap.CeilingBytes)
 	}
 
 	l.lockedInUse += req.Bytes
@@ -420,7 +423,7 @@ func (l *Ledger) Claim(ctx context.Context, req ClaimRequest) (*Lease, error) {
 	snap, err := l.monitor.Snapshot(ctx)
 	if err != nil {
 		l.metrics.recordDeny(prio)
-		return nil, fmt.Errorf("%w: %w", secret.ErrCapacityExceeded, err)
+		return nil, fmt.Errorf("%w: %w", ErrCapacityExceeded, err)
 	}
 	l.metrics.ceilingBytes.Set(int64(snap.CeilingBytes))
 
@@ -449,7 +452,7 @@ func (l *Ledger) Claim(ctx context.Context, req ClaimRequest) (*Lease, error) {
 	if len(l.interactive)+len(l.background) >= l.maxQueueDepth {
 		l.mu.Unlock()
 		l.metrics.recordDeny(prio)
-		return nil, fmt.Errorf("%w: %w", secret.ErrCapacityExceeded, ErrQueueFull)
+		return nil, fmt.Errorf("%w: %w", ErrCapacityExceeded, ErrQueueFull)
 	}
 
 	l.nextID++
@@ -520,7 +523,7 @@ func (l *Ledger) Claim(ctx context.Context, req ClaimRequest) (*Lease, error) {
 
 			l.metrics.recordDeny(prio)
 			l.signalSchedule()
-			return nil, fmt.Errorf("%w: %w", secret.ErrCapacityExceeded, ctx.Err())
+			return nil, fmt.Errorf("%w: %w", ErrCapacityExceeded, ctx.Err())
 		}
 	}
 }

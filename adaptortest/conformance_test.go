@@ -1,6 +1,7 @@
 package adaptortest
 
 import (
+	"context"
 	"testing"
 )
 
@@ -25,16 +26,13 @@ func TestConformanceOpPassesForFakeOp(t *testing.T) {
 	ConformanceOp(t, NewFakeOpAdaptor("fake-hmac", nil), []byte("sample-secret-material"))
 }
 
-// An op that returns raw plaintext must FAIL the suite: the contract is
-// finished results only.
+// An op that returns raw plaintext must produce conformance violations:
+// the contract is finished results only.
 func TestConformanceOpRejectsLeakingOp(t *testing.T) {
 	leaky := NewFakeOpAdaptor("leaky", func(_ context.Context, plain []byte, _ []byte) ([]byte, error) {
 		return append([]byte(nil), plain...), nil
 	})
-	passed := t.Run("leaky op runs the suite", func(t *testing.T) {
-		ConformanceOp(t, leaky, []byte("must-not-leak"))
-	})
-	if passed {
-		t.Fatal("a plaintext-leaking op must fail the conformance suite")
+	if violations := conformanceOpViolations(leaky, []byte("must-not-leak")); len(violations) == 0 {
+		t.Fatal("a plaintext-leaking op must produce conformance violations")
 	}
 }

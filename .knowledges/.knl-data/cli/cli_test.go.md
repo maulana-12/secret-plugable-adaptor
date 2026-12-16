@@ -1,0 +1,18 @@
+# cli/cli_test.go
+
+- imports: 0 exact, 33 lazy (14 specifiers unresolved)
+- `cliTestVault` (type, line 22)
+- `newCLITestVault` (function, line 30) calls 0 linked, 1 skipped (external-callee 1)
+- `cliTestVault.Name` (method, line 37)
+- `cliTestVault.Get` (method, line 39) calls 0 linked, 4 skipped (local-receiver 2, external-callee 2)
+- `cliTestVault.Put` (method, line 49) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `cliTestVault.Version` (method, line 65) calls 0 linked, 4 skipped (local-receiver 2, ambiguous-callee 1, external-callee 1)
+- `cliTestVault.latestBlob` (method, line 74) calls 0 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `cliReadOnlyVault` (type, line 81)
+- `cliReadOnlyVault.Name` (method, line 85) calls 0 linked, 1 skipped (local-receiver 1)
+- `cliReadOnlyVault.Get` (method, line 87) calls 0 linked, 1 skipped (local-receiver 1)
+- `testMasterBytes` (function, line 91) calls 0 linked, 2 skipped (external-callee 2)
+- `writeTestConfigFile` (function, line 99) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `TestCLIRotateFanOutAndValueFreeLogs` (function, line 108) calls 9 linked, 23 skipped (local-receiver 17, external-callee 6)
+- `TestCLIRefreshRelayAndRewrap` (function, line 196) calls 11 linked, 37 skipped (local-receiver 29, external-callee 8)
+- `TestCLIDoctorChecksAndZeroEnvASTGuard` (function, line 294) calls 7 linked, 20 skipped (local-receiver 13, external-callee 7)

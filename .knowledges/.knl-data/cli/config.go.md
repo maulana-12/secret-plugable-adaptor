@@ -1,0 +1,35 @@
+# cli/config.go
+
+- imports: 0 exact, 33 lazy (9 specifiers unresolved)
+- `Duration` (type, line 39)
+- `Duration.Std` (method, line 42) calls 1 linked, 0 skipped
+- `Duration.String` (method, line 45) calls 1 linked, 1 skipped (local-receiver 1)
+- `Duration.MarshalJSON` (method, line 48) calls 1 linked, 2 skipped (external-callee 1, local-receiver 1)
+- `Duration.UnmarshalJSON` (method, line 53) calls 1 linked, 8 skipped (external-callee 8)
+- `TransitionRule` (type, line 73)
+- `DefaultTransitionRule` (function, line 79) calls 1 linked, 0 skipped
+- `TransitionRule.Policy` (method, line 87) calls 2 linked, 2 skipped (local-receiver 2)
+- `TransitionRule.IsZero` (method, line 98)
+- `TransitionRule.Validate` (method, line 101) calls 0 linked, 3 skipped (external-callee 3)
+- `TransitionRule.UnmarshalJSON` (method, line 119) calls 2 linked, 17 skipped (external-callee 13, local-receiver 4)
+- `ruleAlias` (type, line 137)
+- `parseTransitionString` (function, line 165) calls 2 linked, 14 skipped (external-callee 12, local-receiver 2)
+- `RotateConfig` (type, line 190)
+- `RotateConfig.normalizeAndValidate` (method, line 195) calls 0 linked, 3 skipped (external-callee 3)
+- `AdaptorConfig` (type, line 216)
+- `AdaptorConfig.UnmarshalJSON` (method, line 225) calls 0 linked, 9 skipped (external-callee 8, local-receiver 1)
+- `Config` (type, line 254)
+- `LoadConfig` (function, line 269) calls 1 linked, 4 skipped (external-callee 4)
+- `ParseConfig` (function, line 281) calls 1 linked, 3 skipped (external-callee 3)
+- `DecodeConfig` (function, line 290) calls 0 linked, 8 skipped (external-callee 4, local-receiver 4)
+- `Config.normalizeAndValidate` (method, line 314) calls 5 linked, 17 skipped (external-callee 14, local-receiver 3)
+- `Config.normalizeTransitions` (method, line 372) calls 4 linked, 15 skipped (external-callee 12, local-receiver 3)
+- `Config.normalizePlaintextRefs` (method, line 428) calls 1 linked, 7 skipped (external-callee 7)
+- `normalizeRefSpec` (function, line 450) calls 0 linked, 6 skipped (external-callee 4, ambiguous-callee 2)
+- `sortedKeys` (function, line 467) calls 0 linked, 4 skipped (external-callee 4)
+- `Config.OrderedAdaptorNames` (method, line 477) calls 1 linked, 0 skipped
+- `Config.ResolveAdaptor` (method, line 482) calls 0 linked, 1 skipped (external-callee 1)
+- `Config.ParseRef` (method, line 493) calls 0 linked, 10 skipped (external-callee 10)
+- `Config.TransitionFor` (method, line 527) calls 0 linked, 8 skipped (external-callee 3, local-receiver 5)
+- `Config.IsPlaintextRef` (method, line 561) calls 0 linked, 3 skipped (external-callee 3)
+- `Config.RefPolicyFor` (method, line 591) calls 2 linked, 0 skipped

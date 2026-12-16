@@ -61,17 +61,22 @@ func (w *RotationWatcher) process(ctx context.Context, ref Ref, newVersion strin
 
 	blob, err := adaptor.Get(ctx, ref)
 	if err != nil {
+		w.dedupe.forget(ref)
 		return fmt.Errorf("secret: %s: watcher re-fetch: %w", formatRef(ref), err)
 	}
 
 	breakGlass := w.hub.isPlaintextRef(adaptor.Name(), ref)
 	keyID := ""
 	if !breakGlass {
-		if hdr, herr := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(w.hub.cfg.maxPayload)); herr == nil {
-			keyID = hdr.KeyID
+		hdr, herr := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(w.hub.cfg.maxPayload))
+		if herr != nil {
+			w.dedupe.forget(ref)
+			return fmt.Errorf("secret: %s: watcher header: %w", formatRef(ref), translateEnvelopeError(herr))
 		}
+		keyID = hdr.KeyID
 	}
 	if err := w.hub.cache.put(ref, newVersion, keyID, blob, breakGlass); err != nil {
+		w.dedupe.forget(ref)
 		return fmt.Errorf("secret: %s: watcher cache: %w", formatRef(ref), err)
 	}
 

@@ -157,8 +157,11 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute primary: %v", err)
 	}
-	if string(res) != "val:rotated-secret-2026" {
-		t.Fatalf("Execute primary result = %q, want %q", res, "val:rotated-secret-2026")
+	if string(res) != "val:" {
+		t.Fatalf("Execute primary result = %q, want %q (op contract: finished result, no plaintext echo)", res, "val:")
+	}
+	if op.saw != "rotated-secret-2026" {
+		t.Fatalf("op saw %q, want the rotated plaintext inside its scope", op.saw)
 	}
 	if got := primary.calls.Load(); got != 0 {
 		t.Fatalf("primary Get calls = %d, want 0 (served from updated cache)", got)
@@ -168,8 +171,11 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute replica: %v", err)
 	}
-	if string(resRep) != "val:rotated-secret-2026" {
-		t.Fatalf("Execute replica result = %q, want %q", resRep, "val:rotated-secret-2026")
+	if string(resRep) != "val:" {
+		t.Fatalf("Execute replica result = %q, want %q (op contract: finished result, no plaintext echo)", resRep, "val:")
+	}
+	if op.saw != "rotated-secret-2026" {
+		t.Fatalf("replica op saw %q, want the rotated plaintext inside its scope", op.saw)
 	}
 	if got := replica.calls.Load(); got != 0 {
 		t.Fatalf("replica Get calls = %d, want 0 (served from updated cache)", got)

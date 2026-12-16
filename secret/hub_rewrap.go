@@ -162,10 +162,6 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 		return fmt.Errorf("%w: provider %q returned nil key buffer", ErrKeyNotFound, targetKeyID)
 	}
 	prevKeyID := ring.primaryKeyID()
-	if err := ring.setPrimary(targetKeyID, newKeyBuf, policy); err != nil {
-		_ = newKeyBuf.Destroy()
-		return err
-	}
 
 	resolvedRef := Ref{
 		Adaptor: adaptor.Name(),
@@ -195,29 +191,42 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 	}
 	plainLocked, err := envelope.Open(blob, canonKey, resolver, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
 	if err != nil {
-		return fmt.Errorf("secret: %s: open during rewrap: %w", formatRef(resolvedRef), err)
+		return fmt.Errorf("secret: %s: open during rewrap: %w", formatRef(resolvedRef), translateEnvelopeError(err))
 	}
 	defer func() { _ = plainLocked.Destroy() }()
 
-	_, newPrimaryLocked, err := ring.primaryClone()
-	if err != nil {
-		return fmt.Errorf("secret: %s: primary key for rewrap: %w", formatRef(resolvedRef), err)
+	// Phase 1: promote the new primary key only AFTER the dual-read open
+	// above — immediate policies wipe the old key here, duration policies
+	// park it in the retired window.
+	if err := ring.setPrimary(targetKeyID, newKeyBuf, policy); err != nil {
+		_ = newKeyBuf.Destroy()
+		return err
 	}
-	defer func() { _ = newPrimaryLocked.Destroy() }()
+
+	sealedKeyID, sealKey, err := ring.primaryClone()
+	if err != nil {
+		return fmt.Errorf("secret: %s: clone primary key during rewrap: %w", formatRef(resolvedRef), err)
+	}
+	defer func() { _ = sealKey.Destroy() }()
 
 	rewrappedBlob, err := envelope.Seal(
 		plainLocked,
 		canonKey,
-		targetKeyID,
-		newPrimaryLocked,
+		sealedKeyID,
+		sealKey,
 		envelope.WithMaxPayloadSize(h.cfg.maxPayload),
 	)
 	if err != nil {
-		return fmt.Errorf("secret: %s: seal during rewrap: %w", formatRef(resolvedRef), err)
+		return fmt.Errorf("secret: %s: seal during rewrap: %w", formatRef(resolvedRef), translateEnvelopeError(err))
 	}
 
-	if err := h.cache.replace(resolvedRef, version, targetKeyID, rewrappedBlob, false); err != nil {
+	if err := h.cache.replace(resolvedRef, version, sealedKeyID, rewrappedBlob, false); err != nil {
 		return fmt.Errorf("secret: %s: cache replace after rewrap: %w", formatRef(resolvedRef), err)
+	}
+	if ref.Adaptor != resolvedRef.Adaptor {
+		if err := h.cache.replace(ref, version, sealedKeyID, rewrappedBlob, false); err != nil {
+			return fmt.Errorf("secret: %s: cache replace (caller ref): %w", formatRef(ref), err)
+		}
 	}
 
 	// Phase 3: Retire & wipe expired keys.

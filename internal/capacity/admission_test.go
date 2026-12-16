@@ -7,8 +7,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
 func newTestMonitor(t *testing.T, memAvail uint64, load1m float64) (*Monitor, func(uint64, float64)) {
@@ -60,13 +58,13 @@ func TestLedgerAdmissionBudgetAndFailClosed(t *testing.T) {
 	}
 
 	// 500 + 300 = 800 > 750 ceiling -> fail-closed ErrCapacityExceeded
-	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 300, Priority: PriorityInteractive}); !errors.Is(err, secret.ErrCapacityExceeded) {
+	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 300, Priority: PriorityInteractive}); !errors.Is(err, ErrCapacityExceeded) {
 		t.Fatalf("expected ErrCapacityExceeded, got %v", err)
 	}
 
 	// Simulate low-RAM drop: MemAvailable drops to 400 -> ceiling = 300 bytes
 	updateStats(400, 0.5)
-	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityInteractive}); !errors.Is(err, secret.ErrCapacityExceeded) {
+	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityInteractive}); !errors.Is(err, ErrCapacityExceeded) {
 		t.Fatalf("expected ErrCapacityExceeded under low RAM, got %v", err)
 	}
 
@@ -265,7 +263,7 @@ func TestLedgerQueueFullHighCPUAndExpvarMetrics(t *testing.T) {
 	ctx := context.Background()
 
 	// Background TryClaim fails closed while CPU load is high
-	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityBackground}); !errors.Is(err, secret.ErrCapacityExceeded) {
+	if _, err := ledger.TryClaim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityBackground}); !errors.Is(err, ErrCapacityExceeded) {
 		t.Fatalf("expected ErrCapacityExceeded for background under high CPU, got %v", err)
 	}
 
@@ -291,7 +289,7 @@ func TestLedgerQueueFullHighCPUAndExpvarMetrics(t *testing.T) {
 	}
 
 	// Second queued arrival hits MaxQueueDepth=1 -> fail-closed ErrCapacityExceeded
-	if _, err := ledger.Claim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityBackground, Deadline: time.Second}); !errors.Is(err, secret.ErrCapacityExceeded) {
+	if _, err := ledger.Claim(ctx, ClaimRequest{Bytes: 100, Priority: PriorityBackground, Deadline: time.Second}); !errors.Is(err, ErrCapacityExceeded) {
 		t.Fatalf("expected ErrCapacityExceeded when queue full, got %v", err)
 	}
 

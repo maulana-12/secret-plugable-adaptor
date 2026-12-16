@@ -31,7 +31,7 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 	sealedV1 := sealForTest(t, ref, keyV1, "envelope-secret-payload")
 
 	vault := &fakeVault{name: "fake", blobs: map[string][]byte{"svc/signing-key": bytes.Clone(sealedV1)}}
-	op := &fakeOp{name: "echo", out: []byte("out:")}
+	op := &fakeOp{name: "echo", out: []byte("out:"), echoPlain: true}
 
 	hub, err := New(WithKeyProvider(provV1))
 	if err != nil {
@@ -170,5 +170,79 @@ func TestHubRewrapImmediatePolicyRetiresImmediately(t *testing.T) {
 	}
 	if _, err := ring.resolveForOpen("k1"); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("immediate policy must retire/wipe k1 immediately, got %v", err)
+	}
+}
+
+func TestHubCloseWipesKeyRingAndTranslatesRewrapErrors(t *testing.T) {
+	keyV1 := newTestMaster(t)
+	keyV2 := make([]byte, testMasterSize)
+	for i := range keyV2 {
+		keyV2[i] = byte(150 + i)
+	}
+
+	provV1, err := NewStaticKeyProvider("k1", bytes.Clone(keyV1))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider k1: %v", err)
+	}
+	defer func() { _ = provV1.Close() }()
+
+	provV2, err := NewStaticKeyProvider("k2", bytes.Clone(keyV2))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider k2: %v", err)
+	}
+	defer func() { _ = provV2.Close() }()
+
+	// Seed a ciphertext sealed under "other/key" under "target/key" to verify
+	// Rewrap translates envelope.ErrAADVerifyFailed into secret.ErrAADVerifyFailed.
+	transplanted := sealForTest(t, Ref{Key: "other/key"}, keyV1, "secret-payload")
+	validRef := Ref{Key: "valid/key"}
+	validBlob := sealForTest(t, validRef, keyV1, "valid-payload")
+
+	vault := &fakeVault{
+		name: "fake",
+		blobs: map[string][]byte{
+			"target/key": transplanted,
+			"valid/key":  validBlob,
+		},
+	}
+
+	hub, err := New(WithKeyProvider(provV1))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = hub.Register(vault)
+	_ = hub.SetDefault("fake")
+
+	if err := hub.Rewrap(context.Background(), Ref{Key: "target/key"}, RewrapOptions{
+		NewKeyID:       "k2",
+		NewKeyProvider: provV2,
+	}); !errors.Is(err, ErrAADVerifyFailed) {
+		t.Fatalf("want ErrAADVerifyFailed on transplanted ciphertext rewrap, got %v", err)
+	}
+
+	// Perform a valid duration rewrap so both primary (k2) and retired (k1) keys
+	// occupy locked RAM in the keyring, then verify Hub.Close() closes the ring.
+	if err := hub.Rewrap(context.Background(), validRef, RewrapOptions{
+		NewKeyID:       "k2",
+		NewKeyProvider: provV2,
+		Policy:         TransitionPolicy{Mode: TransitionDuration, Duration: time.Hour},
+		RetireOldKey:   true,
+	}); err != nil {
+		t.Fatalf("valid Rewrap: %v", err)
+	}
+
+	ring, err := hub.ensureKeyRing(context.Background())
+	if err != nil {
+		t.Fatalf("ensureKeyRing: %v", err)
+	}
+
+	if err := hub.Close(); err != nil {
+		t.Fatalf("Hub.Close: %v", err)
+	}
+	if _, err := ring.resolveForOpen("k2"); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("want ErrHubClosed from closed keyring after Hub.Close, got %v", err)
+	}
+	if _, err := ring.resolveForOpen("k1"); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("want ErrHubClosed for retired key after Hub.Close, got %v", err)
 	}
 }

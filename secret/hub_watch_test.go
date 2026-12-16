@@ -329,3 +329,54 @@ func TestRotationWatcherGuards(t *testing.T) {
 		t.Fatalf("want ErrHubClosed, got %v", err)
 	}
 }
+
+func TestNotifyDoorRollsBackDedupeOnFailureAndRejectsInvalidEnvelope(t *testing.T) {
+	hub, rw, backend, ref := newWatcherFixture(t)
+	mu, got, _ := collectEvents(t, hub, ref)
+	ctx := context.Background()
+
+	// 1. Transient backend Get error must roll back dedupe so retry succeeds.
+	backend.mu.Lock()
+	delete(backend.blobs, ref.Key)
+	backend.mu.Unlock()
+
+	if err := rw.Notify(ctx, ref, "v2"); err == nil {
+		t.Fatal("Notify with failing backend Get must return an error")
+	}
+	mu.Lock()
+	if len(*got) != 0 {
+		t.Fatalf("failed Notify must not emit events, got %+v", *got)
+	}
+	mu.Unlock()
+
+	// Restore valid envelope and retry the exact same version "v2".
+	master := newTestMaster(t)
+	sealedV2 := sealForTest(t, ref, master, "rotated-v2")
+	backend.mu.Lock()
+	backend.blobs[ref.Key] = sealedV2
+	backend.mu.Unlock()
+
+	if err := rw.Notify(ctx, ref, "v2"); err != nil {
+		t.Fatalf("retry Notify v2 after transient failure: %v", err)
+	}
+	mu.Lock()
+	if len(*got) != 1 || (*got)[0].NewVersion != "v2" {
+		t.Fatalf("expected retry Notify v2 to emit event, got %+v", *got)
+	}
+	mu.Unlock()
+
+	// 2. Malformed / un-enveloped payload on non-plaintext ref must fail closed
+	// and roll back dedupe without poisoning the cache.
+	backend.mu.Lock()
+	backend.blobs[ref.Key] = []byte("raw-plaintext-not-spa1")
+	backend.mu.Unlock()
+
+	if err := rw.Notify(ctx, ref, "v3"); err == nil {
+		t.Fatal("Notify with non-envelope payload must fail closed")
+	}
+	mu.Lock()
+	if len(*got) != 1 {
+		t.Fatalf("malformed envelope Notify must not emit event, got %+v", *got)
+	}
+	mu.Unlock()
+}

@@ -1,0 +1,17 @@
+# secret/keyprovider.go
+
+- imports: 0 exact, 0 lazy (9 specifiers unresolved)
+- `KeyProvider` (type, line 35)
+- `wipeKeySlice` (function, line 45)
+- `validateProviderKeyID` (function, line 53) calls 0 linked, 4 skipped (external-callee 4)
+- `parseEnvelopeKeyBytes` (function, line 64) calls 5 linked, 8 skipped (external-callee 8)
+- `FileKeyProvider` (type, line 90)
+- `NewFileKeyProvider` (function, line 96) calls 1 linked, 2 skipped (external-callee 2)
+- `FileKeyProvider.KeyID` (method, line 111)
+- `FileKeyProvider.Path` (method, line 119)
+- `FileKeyProvider.Load` (method, line 128) calls 1 linked, 15 skipped (external-callee 8, local-receiver 7)
+- `StaticKeyProvider` (type, line 165)
+- `NewStaticKeyProvider` (function, line 174) calls 3 linked, 3 skipped (external-callee 3)
+- `StaticKeyProvider.KeyID` (method, line 196)
+- `StaticKeyProvider.Load` (method, line 205) calls 1 linked, 10 skipped (external-callee 3, local-receiver 7)
+- `StaticKeyProvider.Close` (method, line 245) calls 0 linked, 3 skipped (local-receiver 3)

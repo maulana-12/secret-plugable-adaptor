@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -335,28 +334,6 @@ func auditErrorCode(err error) string {
 	}
 }
 
-type auditLoggerCarrier interface {
-	auditLogger() AuditLogger
-}
-
-type auditedKeyProvider struct {
-	KeyProvider
-	logger AuditLogger
-}
-
-func (a auditedKeyProvider) auditLogger() AuditLogger {
-	return a.logger
-}
-
-var auditLoggerByMap sync.Map // map[uintptr]AuditLogger
-
-func plaintextRefsPtr(m map[string]struct{}) uintptr {
-	if m == nil {
-		return 0
-	}
-	return reflect.ValueOf(m).Pointer()
-}
-
 // WithAuditLogger configures a value-free AuditLogger on the Hub.
 // Fails closed if logger is nil.
 func WithAuditLogger(logger AuditLogger) Option {
@@ -364,18 +341,7 @@ func WithAuditLogger(logger AuditLogger) Option {
 		if logger == nil {
 			return fmt.Errorf("secret: nil audit logger")
 		}
-		if c.keyProvider != nil {
-			c.keyProvider = auditedKeyProvider{
-				KeyProvider: c.keyProvider,
-				logger:      logger,
-			}
-		}
-		if c.plaintextRefs == nil {
-			c.plaintextRefs = make(map[string]struct{})
-		}
-		if ptr := plaintextRefsPtr(c.plaintextRefs); ptr != 0 {
-			auditLoggerByMap.Store(ptr, logger)
-		}
+		c.auditLogger = logger
 		return nil
 	}
 }
@@ -383,20 +349,10 @@ func WithAuditLogger(logger AuditLogger) Option {
 // AuditLogger returns the configured AuditLogger for the Hub, or NopAuditLogger
 // if none was configured.
 func (h *Hub) AuditLogger() AuditLogger {
-	if h == nil {
+	if h == nil || h.cfg.auditLogger == nil {
 		return NopAuditLogger{}
 	}
-	if carrier, ok := h.cfg.keyProvider.(auditLoggerCarrier); ok && carrier.auditLogger() != nil {
-		return carrier.auditLogger()
-	}
-	if ptr := plaintextRefsPtr(h.cfg.plaintextRefs); ptr != 0 {
-		if v, ok := auditLoggerByMap.Load(ptr); ok {
-			if l, ok := v.(AuditLogger); ok && l != nil {
-				return l
-			}
-		}
-	}
-	return NopAuditLogger{}
+	return h.cfg.auditLogger
 }
 
 // RecordAudit sanitizes event and emits it to the Hub's configured AuditLogger,

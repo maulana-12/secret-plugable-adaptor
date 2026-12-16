@@ -205,44 +205,59 @@ func Conformance(t *testing.T, a secret.Adaptor) {
 	}
 }
 
-// ConformanceOp verifies the module-adaptor contract: a non-empty name,
-// a finished (never raw-plaintext) result, and fail-closed behavior once
-// the scoped plaintext buffer is destroyed.
-func ConformanceOp(t *testing.T, op secret.OpAdaptor, sampleSecret []byte) {
-	t.Helper()
+// conformanceOpViolations runs the OpAdaptor contract checks and
+// returns violation descriptions; an empty slice means conformant.
+// Keeping the checks side-effect free lets negative tests assert
+// violations without failing the surrounding test binary.
+func conformanceOpViolations(op secret.OpAdaptor, sampleSecret []byte) []string {
+	var violations []string
 	if op == nil {
-		t.Fatal("adaptortest: op adaptor is nil")
+		return []string{"op adaptor is nil"}
 	}
 	if !validName(op.Name()) {
-		t.Fatalf("op name %q must be non-empty and free of delimiters", op.Name())
+		violations = append(violations, fmt.Sprintf("op name %q must be non-empty and free of delimiters", op.Name()))
 	}
 
 	plain, err := secret.NewBuffer(append([]byte(nil), sampleSecret...))
 	if err != nil {
-		t.Skipf("locked memory unavailable: %v", err)
+		return append(violations, "locked memory unavailable: "+err.Error())
 	}
 	defer func() { _ = plain.Destroy() }()
 
 	ctx := context.Background()
 	in := []byte("adaptortest-op-input")
-	result, err := op.Run(ctx, plain, in)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if result == nil {
-		t.Fatal("Run must return a finished result")
-	}
-	if bytes.Contains(result, sampleSecret) {
-		t.Fatal("OpAdaptor leaked raw plaintext in its result: backends receive finished output only")
+	result, runErr := op.Run(ctx, plain, in)
+	if runErr != nil {
+		violations = append(violations, fmt.Sprintf("Run: %v", runErr))
+	} else {
+		if result == nil {
+			violations = append(violations, "Run must return a finished result")
+		}
+		if bytes.Contains(result, sampleSecret) {
+			violations = append(violations, "OpAdaptor leaked raw plaintext in its result: backends receive finished output only")
+		}
 	}
 
 	// Fail-closed: a destroyed buffer must never yield a result.
 	destroyed, derr := secret.NewBuffer(append([]byte(nil), sampleSecret...))
 	if derr != nil {
-		t.Skipf("locked memory unavailable: %v", derr)
+		return append(violations, "locked memory unavailable: "+derr.Error())
 	}
 	_ = destroyed.Destroy()
 	if res2, err2 := op.Run(ctx, destroyed, in); err2 == nil {
-		t.Fatalf("Run on a destroyed buffer must fail, got result %q", res2)
+		violations = append(violations, "Run on a destroyed buffer must fail")
+	} else {
+		_ = res2
+	}
+	return violations
+}
+
+// ConformanceOp verifies the module-adaptor contract: a non-empty name,
+// a finished (never raw-plaintext) result, and fail-closed behavior once
+// the scoped plaintext buffer is destroyed.
+func ConformanceOp(t *testing.T, op secret.OpAdaptor, sampleSecret []byte) {
+	t.Helper()
+	for _, violation := range conformanceOpViolations(op, sampleSecret) {
+		t.Error(violation)
 	}
 }

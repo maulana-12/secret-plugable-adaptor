@@ -2,6 +2,7 @@ package secret
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -193,6 +194,16 @@ func (p *spotPool) worker() {
 	}
 }
 
+// translateCapacityError maps internal capacity sentinels onto the
+// public secret sentinel so callers can errors.Is without importing
+// internal packages (sentinel ownership map in errors.go).
+func translateCapacityError(err error) error {
+	if errors.Is(err, capacity.ErrCapacityExceeded) {
+		return fmt.Errorf("%w: %w", ErrCapacityExceeded, err)
+	}
+	return err
+}
+
 func mapSpotPriority(p SpotPriority) capacity.Priority {
 	if p == Background {
 		return capacity.PriorityBackground
@@ -217,7 +228,7 @@ func (h *Hub) Claim(ctx context.Context, req SpotRequest) (*Spot, error) {
 		Deadline: req.Deadline,
 	})
 	if err != nil {
-		return nil, err
+		return nil, translateCapacityError(err)
 	}
 	return &Spot{lease: lease}, nil
 }
@@ -239,7 +250,7 @@ func (h *Hub) TryClaim(ctx context.Context, req SpotRequest) (*Spot, error) {
 		Deadline: req.Deadline,
 	})
 	if err != nil {
-		return nil, err
+		return nil, translateCapacityError(err)
 	}
 	return &Spot{lease: lease}, nil
 }

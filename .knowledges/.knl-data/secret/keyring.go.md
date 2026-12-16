@@ -1,0 +1,16 @@
+# secret/keyring.go
+
+- imports: 0 exact, 8 lazy (4 specifiers unresolved)
+- `retiredKeyEntry` (type, line 15)
+- `retiredKeyEntry.expired` (method, line 22) calls 0 linked, 3 skipped (local-receiver 3)
+- `retiredKeyEntry.destroy` (method, line 29) calls 0 linked, 1 skipped (local-receiver 1)
+- `keyRing` (type, line 41)
+- `newKeyRing` (function, line 49) calls 0 linked, 1 skipped (external-callee 1)
+- `cloneBuffer` (function, line 63) calls 1 linked, 6 skipped (local-receiver 4, external-callee 2)
+- `keyRing.setPrimary` (method, line 92) calls 1 linked, 8 skipped (local-receiver 7, external-callee 1)
+- `keyRing.primaryKeyID` (method, line 136) calls 0 linked, 2 skipped (local-receiver 2)
+- `keyRing.primaryClone` (method, line 147) calls 1 linked, 6 skipped (local-receiver 5, external-callee 1)
+- `keyRing.resolveForOpen` (method, line 170) calls 2 linked, 14 skipped (local-receiver 10, external-callee 4)
+- `keyRing.retireKey` (method, line 215) calls 0 linked, 11 skipped (local-receiver 9, external-callee 2)
+- `keyRing.purgeExpired` (method, line 261) calls 0 linked, 6 skipped (local-receiver 4, external-callee 2)
+- `keyRing.close` (method, line 279) calls 0 linked, 5 skipped (local-receiver 4, external-callee 1)

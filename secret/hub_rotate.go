@@ -334,7 +334,7 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 	if !breakGlass {
 		hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
 		if err != nil {
-			return fmt.Errorf("secret: %s: %w", formatRef(resolvedFrom), err)
+			return fmt.Errorf("secret: %s: %w", formatRef(resolvedFrom), translateEnvelopeError(err))
 		}
 		keyID = hdr.KeyID
 	}

@@ -1,6 +1,9 @@
 package secret
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,13 +16,14 @@ import (
 const coreModulePath = "github.com/maulana-12/secret-plugable-adaptor"
 
 // corePackages are the dependency-rule protected core packages: they
-// must never pull in a third-party backend SDK.
+// must never pull in a third-party backend SDK. Paths are relative to
+// this test's package directory (go test runs with CWD = package dir).
 var corePackages = []string{
-	"./secret",
-	"./internal/locked",
-	"./internal/envelope",
-	"./internal/capacity",
-	"./cli",
+	".",
+	"../internal/locked",
+	"../internal/envelope",
+	"../internal/capacity",
+	"../cli",
 }
 
 // isStdlib reports whether an import path belongs to the Go standard
@@ -60,9 +64,9 @@ func TestCoreHasNoThirdPartyDeps(t *testing.T) {
 	}
 }
 
-// TestCoreNeverReadsEnvironment scans core sources for os.Getenv and
-// os.LookupEnv: keys are owned by integrators via KeyProvider, the hub
-// never reads environment variables.
+// TestCoreNeverReadsEnvironment parses core sources with go/ast and fails
+// when any code actually CALLS os.Getenv / os.LookupEnv / os.Environ.
+// AST-based so comments mentioning the APIs never produce false positives.
 func TestCoreNeverReadsEnvironment(t *testing.T) {
 	dirs := []string{
 		".",
@@ -71,7 +75,7 @@ func TestCoreNeverReadsEnvironment(t *testing.T) {
 		filepath.Join("..", "internal", "capacity"),
 		filepath.Join("..", "cli"),
 	}
-	banned := []string{"os.Getenv", "os.LookupEnv"}
+	banned := map[string]bool{"Getenv": true, "LookupEnv": true, "Environ": true}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -81,15 +85,29 @@ func TestCoreNeverReadsEnvironment(t *testing.T) {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-			if err != nil {
-				t.Fatalf("read %s/%s: %v", dir, entry.Name(), err)
+			path := filepath.Join(dir, entry.Name())
+			fset := token.NewFileSet()
+			f, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Errorf("parse %s: %v", path, parseErr)
+				continue
 			}
-			for _, pattern := range banned {
-				if strings.Contains(string(data), pattern) {
-					t.Errorf("%s/%s uses %s: the core never reads the environment", dir, entry.Name(), pattern)
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
 				}
-			}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok || ident.Name != "os" || !banned[sel.Sel.Name] {
+					return true
+				}
+				t.Errorf("%s calls os.%s: the core never reads the environment", path, sel.Sel.Name)
+				return false
+			})
 		}
 	}
 }

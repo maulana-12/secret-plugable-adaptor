@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -143,18 +144,22 @@ func (v *watchTestVault) setSecretAndNotify(version string, sealed []byte, notif
 	}
 }
 
+// pollOnlyTestVault deliberately exposes ONLY Name, Get, and Version via
+// composition (not embedding): embedding *watchTestVault would promote the
+// Watch method, and the daemon would take the native-watch path instead of
+// the versioner-poll fallback this test exists to cover.
 type pollOnlyTestVault struct {
-	*watchTestVault
+	inner *watchTestVault
 }
 
-func (p pollOnlyTestVault) Name() string { return p.watchTestVault.Name() }
+func (p pollOnlyTestVault) Name() string { return p.inner.Name() }
 
 func (p pollOnlyTestVault) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
-	return p.watchTestVault.Get(ctx, ref)
+	return p.inner.Get(ctx, ref)
 }
 
 func (p pollOnlyTestVault) Version(ctx context.Context, ref secret.Ref) (string, error) {
-	return p.watchTestVault.Version(ctx, ref)
+	return p.inner.Version(ctx, ref)
 }
 
 func sealCLIWatchSecret(t *testing.T, kp *secret.StaticKeyProvider, ref secret.Ref, plaintext string) []byte {
@@ -202,6 +207,11 @@ func waitForCaptureFile(t *testing.T, path string, timeout time.Duration) childD
 	}
 }
 
+// watchChildDir is registered so the child test binary (run with
+// -test.run=^TestWatchChildHelper$) accepts the daemon's --arg
+// --watch-child-dir <dir> pass-through instead of failing flag parsing.
+var watchChildDir = flag.String("watch-child-dir", "", "output directory for TestWatchChildHelper delivery capture")
+
 func TestCLIWatchDeliversViaStdinOnlyAndCleanShutdown(t *testing.T) {
 	cfgPath := writeTestConfigFile(t, `{
 		"default": "vault",
@@ -228,6 +238,12 @@ func TestCLIWatchDeliversViaStdinOnlyAndCleanShutdown(t *testing.T) {
 	var outMu sync.Mutex
 	syncStdout := &lockedWriter{mu: &outMu, w: &stdout}
 	syncStderr := &lockedWriter{mu: &outMu, w: &stderr}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("--- daemon stdout ---\n%s", stdout.String())
+			t.Logf("--- daemon stderr ---\n%s", stderr.String())
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -336,7 +352,7 @@ func TestCLIWatchPollingFallbackUsageAndZeroEnvGuard(t *testing.T) {
 	ref := secret.Ref{Adaptor: "pollvault", Key: "db/password"}
 	baseVault := newWatchTestVault("pollvault")
 	baseVault.setSecretAndNotify("v1", sealCLIWatchSecret(t, kp, ref, "poll-secret-1"), false)
-	pollVault := pollOnlyTestVault{watchTestVault: baseVault}
+	pollVault := pollOnlyTestVault{inner: baseVault}
 
 	captureDir := t.TempDir()
 	var stdout, errBuf bytes.Buffer

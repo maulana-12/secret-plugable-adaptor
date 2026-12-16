@@ -58,6 +58,10 @@ type fakeOp struct {
 	saw       string
 	out       []byte
 	panicFlag bool
+	// echoPlain turns the op into a white-box probe that appends the
+	// in-scope plaintext to its result. Internal tests only: production
+	// ops must return finished results, never raw plaintext.
+	echoPlain bool
 }
 
 func (f *fakeOp) Name() string { return f.name }
@@ -66,13 +70,20 @@ func (f *fakeOp) Run(_ context.Context, plain *Buffer, in []byte) ([]byte, error
 	if f.panicFlag {
 		panic("boom")
 	}
+	var echoed []byte
 	if err := plain.Reveal(func(raw []byte) error {
 		f.mu.Lock()
 		f.saw = string(raw)
+		if f.echoPlain {
+			echoed = append(append([]byte(nil), f.out...), raw...)
+		}
 		f.mu.Unlock()
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if echoed != nil {
+		return echoed, nil
 	}
 	return append(bytes.Clone(f.out), in...), nil
 }

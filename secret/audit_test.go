@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -200,8 +199,5 @@ func TestAuditEventContractHasNoSecretFieldsOrValueMethods(t *testing.T) {
 		if _, ok := typ.MethodByName(m); ok {
 			t.Fatalf("AuditEvent must not define method %q", m)
 		}
-	}
-	if _, ok := errors.New("test"), (*Hub)(nil); !ok {
-		t.Fatal("unreachable")
 	}
 }

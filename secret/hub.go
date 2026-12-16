@@ -46,6 +46,10 @@ type Hub struct {
 	cfg    hubConfig
 	closed bool
 
+	// ring is the lazily-initialized locked keyring used by Rewrap
+	// (dual-read across old and new envelope keys).
+	ring *keyRing
+
 	subsMu sync.Mutex
 	subs   []subscription
 	subSeq int
@@ -215,6 +219,21 @@ func (h *Hub) plainFromRaw(blob []byte) (*Buffer, string, error) {
 // loadMasterLocked fetches the envelope master key for keyID from the
 // configured provider into locked RAM.
 func (h *Hub) loadMasterLocked(keyID string) (*locked.Buffer, error) {
+	// Keyring first: after Rewrap the cache holds envelopes sealed under the
+	// new primary (or retired dual-read keys) that the single KeyProvider
+	// does not serve. resolveForOpen returns a locked CLONE the caller owns.
+	h.mu.RLock()
+	ring := h.ring
+	h.mu.RUnlock()
+	if ring != nil {
+		lb, ringErr := ring.resolveForOpen(keyID)
+		if ringErr == nil {
+			return lb, nil
+		}
+		// The keyring is authoritative once initialized: an expired or
+		// wiped retired key must not be resurrected via the provider.
+		return nil, ringErr
+	}
 	p := h.cfg.keyProvider
 	if p == nil {
 		return nil, fmt.Errorf("%w: no key provider configured", ErrKeyNotFound)
@@ -362,12 +381,14 @@ func (h *Hub) isClosed() bool {
 	return h.closed
 }
 
-// Close wipes cached ciphertext, drops subscribers, shuts down any spot
-// worker pool, and fails all further use of the hub. Safe to call
-// multiple times.
+// Close wipes cached ciphertext, drops subscribers, closes any locked keyring,
+// shuts down any spot worker pool, and fails all further use of the hub.
+// Safe to call multiple times.
 func (h *Hub) Close() error {
 	h.mu.Lock()
 	h.closed = true
+	ring := h.ring
+	h.ring = nil
 	h.mu.Unlock()
 
 	h.subsMu.Lock()
@@ -376,6 +397,9 @@ func (h *Hub) Close() error {
 
 	h.cache.clear()
 	h.closeSpotPool()
+	if ring != nil {
+		return ring.close()
+	}
 	return nil
 }
 

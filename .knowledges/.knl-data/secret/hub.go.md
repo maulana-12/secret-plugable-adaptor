@@ -1,0 +1,26 @@
+# secret/hub.go
+
+- imports: 0 exact, 10 lazy (6 specifiers unresolved)
+- `subscription` (type, line 20)
+- `subscription.matches` (method, line 30)
+- `Hub` (type, line 42)
+- `New` (function, line 59) calls 3 linked, 0 skipped
+- `Hub.closedErr` (method, line 71) calls 0 linked, 2 skipped (local-receiver 2)
+- `Hub.Register` (method, line 81) calls 1 linked, 1 skipped (local-receiver 1)
+- `Hub.RegisterOp` (method, line 89) calls 1 linked, 1 skipped (local-receiver 1)
+- `Hub.SetDefault` (method, line 98) calls 1 linked, 1 skipped (local-receiver 1)
+- `Hub.Default` (method, line 106) calls 0 linked, 1 skipped (local-receiver 1)
+- `Hub.Execute` (method, line 115) calls 7 linked, 11 skipped (local-receiver 9, external-callee 2)
+- `Hub.openEnvelope` (method, line 175) calls 10 linked, 4 skipped (external-callee 3, local-receiver 1)
+- `Hub.plainFromRaw` (method, line 204) calls 1 linked, 4 skipped (external-callee 2, local-receiver 2)
+- `Hub.loadMasterLocked` (method, line 221) calls 0 linked, 11 skipped (local-receiver 7, external-callee 4)
+- `Hub.isPlaintextRef` (method, line 257) calls 2 linked, 0 skipped
+- `Hub.Refresh` (method, line 269) calls 8 linked, 15 skipped (local-receiver 11, external-callee 4)
+- `Hub.Subscribe` (method, line 318) calls 1 linked, 7 skipped (local-receiver 5, external-callee 2)
+- `Hub.dispatchEvent` (method, line 347) calls 1 linked, 6 skipped (local-receiver 3, external-callee 3)
+- `Hub.invokeSubscriber` (method, line 362) calls 0 linked, 5 skipped (external-callee 4, local-receiver 1)
+- `Hub.isClosed` (method, line 378) calls 0 linked, 2 skipped (local-receiver 2)
+- `Hub.Close` (method, line 387) calls 1 linked, 5 skipped (local-receiver 5)
+- `runOp` (function, line 403) calls 0 linked, 4 skipped (external-callee 2, local-receiver 2)
+- `translateEnvelopeError` (function, line 416) calls 0 linked, 6 skipped (external-callee 6)
+- `formatRef` (function, line 430) calls 0 linked, 1 skipped (external-callee 1)
