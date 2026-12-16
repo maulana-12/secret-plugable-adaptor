@@ -39,14 +39,15 @@ Kemampuan lain bersifat opsional dan dideteksi otomatis (capability interface):
 Core 100% stdlib Go. SDK backend hanya hidup di package adaptor
 masing-masing, dan CI meng-*enforce* itu.
 
-**2. Secret terisolasi di RAM.** Setiap nilai dialokasikan lewat
-`mmap + mlock` (fail-closed: mlock gagal = error, bukan fallback diam-diam),
-dikelilingi guard pages `PROT_NONE`, canary, `MADV_DONTDUMP`, `RLIMIT_CORE=0`,
-dan wipe anti-optimisasi. `*Secret` tidak punya `String()`/`Bytes()` —
-plaintext hanya lewat pola closure:
+**2. Secret terisolasi — BE tidak pernah melihat plaintext.** Setiap nilai
+dialokasikan lewat `mmap + mlock` (fail-closed: mlock gagal = error, bukan
+fallback diam-diam), dikelilingi guard pages `PROT_NONE`, canary,
+`MADV_DONTDUMP`, `RLIMIT_CORE=0`, dan wipe anti-optimisasi. BE mengonsumsi
+secret hanya lewat operasi — plaintext hanya hidup di enclave untuk kode
+op adaptor:
 
 ```go
-s.Reveal(func(plain []byte) error { /* pakai plain di sini saja */ return nil })
+mac, _ := hub.Execute(ctx, ref, "hmac-sha256", data) // BE terima hasil jadi
 ```
 
 ## Yang lain di balik itu
@@ -55,8 +56,9 @@ s.Reveal(func(plain []byte) error { /* pakai plain di sini saja */ return nil })
 |---|---|
 | Banyak adaptor + default | `hub.Register(a)`, `hub.SetDefault("gsm")`; `Ref{Adaptor: ""}` jatuh ke default |
 | Rotasi trigger manual | API modul `hub.Rotate(ctx, ref, gen)` — jalur utama; CLI opsional `secret-adaptor rotate` (wrapper tipis) untuk cron eksternal; exit-code friendly, fan-out ke replica |
-| Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima `*Secret` baru, buffer lama di-wipe |
+| Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima Event (metadata); ambil hasil terbaru via `Execute` |
 | Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
+| Relay passthrough | `hub.Relay(from, to)` memindahkan ciphertext antar adaptor tanpa dekripsi — sync antar-vault, migrasi, backup: zero-plaintext |
 | Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke ref; kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
 | Kapasitas | budget RAM `≤ 75% × MemAvailable` (fail-closed), worker pool + queue dengan coalescing, Spot API (`Claim`/`TryClaim`) untuk BE yang menunggu atau fail-fast |
 | Kripto pluggable | capability `CryptoAdaptor` (Argon2id, RSA-wrap, KMS — dibuat pihak ketiga) — core tetap hanya AES-256-GCM + HKDF dari stdlib |
@@ -80,8 +82,9 @@ notify / poll / push       ketiga): polling   ketiga): WrapDEK/KDF
 Dua mode rotasi (vault pihak ketiga adalah sumber kebenaran):
 
 - **Vault-managed (default)** — vault rotate mandiri → notify native /
-  polling → hub re-fetch (cache diperbarui) → open di enclave → subscriber
-  dapat secret baru. Aplikasi cukup `Get` + `Subscribe`.
+  polling → hub re-fetch (cache diperbarui) → subscriber dapat Event
+  (metadata); konsumen ambil hasil via `Execute`. Aplikasi cukup `Execute`
+  + `Subscribe`.
 - **Trigger manual** — vault yang tidak self-rotate: API modul
   `hub.Rotate()` (jalur utama) atau CLI opsional `secret-adaptor rotate`
   (wrapper tipis untuk cron eksternal) → generate → seal → `Put` ciphertext
@@ -119,14 +122,15 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
 
 ## Kejujuran engineering
 
-- Scope: hub = enkripsi, isolasi, rotasi. Garansi berakhir di `Reveal` —
-  setelah plaintext keluar dari pintu itu, byte adalah milik konsumen; kami
-  tidak tahu dan tidak perlu tahu apa yang mereka lakukan dengannya.
+- Scope: hub = penjaga + sandbox eksekusi generik. Plaintext tidak pernah
+  keluar dari enclave ke BE — yang melihatnya hanya kode op adaptor di
+  dalam scope; kami tidak tahu dan tidak perlu tahu apa yang dihitungnya.
 - Runtime Go bisa menyalin plaintext tanpa kontrol kita — bukan GC-nya (GC Go
   non-moving), melainkan pertumbuhan stack, spill register saat preemption,
   dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat
   salinan heap. Salinan paling berbahaya (heap → swap) ditiadakan dengan
-  alokasi di luar heap; `Reveal` + finalizer memperkecil sisa jendela —
+  alokasi di luar heap; eksekusi op di enclave (scope + wipe) + finalizer
+  memperkecil sisa jendela —
   ini batas sistem, bukan jaminan absolut (PRD §8).
 - `mlock` dibatasi `ulimit -l` / butuh `CAP_IPC_LOCK` di container —
   `secret-adaptor doctor` memverifikasinya; gagal mlock = fail-closed.

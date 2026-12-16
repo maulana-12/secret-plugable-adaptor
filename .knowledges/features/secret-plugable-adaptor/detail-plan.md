@@ -21,10 +21,10 @@ RAM) ada di `crypto-and-capacity.md`.
 ├── cli/                     Kit CLI OPSIONAL (Run + subcommands, tanpa logika
 │                            duplikat) — binary final dirakit BE dengan
 │                            adaptor pilihan mereka.
-├── cmd/secret-adaptor/      Main contoh perakitan CLI: rotate | refresh | get
-│                            | watch | rewrap | doctor. stdlib flag + json.
+├── cmd/secret-adaptor/      Main contoh perakitan CLI: rotate | refresh |
+│                            watch | rewrap | doctor. stdlib flag + json.
 └── examples/
-    ├── basic/               New → Register → SetDefault → Get → Reveal.
+    ├── basic/               New → Register/RegisterOp → SetDefault → Execute.
     └── cron-rotate/         Config + systemd timer + fan-out replica.
 ```
 
@@ -61,13 +61,20 @@ type Event struct {
 type Hub struct{ /* registry, default, cache versi, subscribers */ }
 
 func New() *Hub
-func (h *Hub) Register(a Adaptor) error                    // duplikat nama -> error
-func (h *Hub) SetDefault(name string) error                // tidak terdaftar -> error
+func (h *Hub) Register(a Adaptor) error       // peran vault; duplikat nama -> error
+func (h *Hub) RegisterOp(o OpAdaptor) error   // peran module adaptor; duplikat -> error
+func (h *Hub) SetDefault(name string) error   // tidak terdaftar -> error
 func (h *Hub) Default() string
-func (h *Hub) Get(ctx context.Context, ref Ref) (*Secret, error)
-func (h *Hub) Refresh(ctx context.Context, ref Ref) (*Secret, bool, error) // paksa re-pull; bool = versi berubah
-func (h *Hub) Subscribe(ref Ref, fn func(Event, *Secret)) (unsubscribe func())
+func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in *Buffer) (*Buffer, error)
+          // SATU-SATUNYA jalur konsumensi BE: open -> op.Run di enclave -> wipe -> hasil
+func (h *Hub) Refresh(ctx context.Context, ref Ref) (changed bool, err error) // paksa re-pull cache
+func (h *Hub) Subscribe(ref Ref, fn func(Event)) (unsubscribe func()) // metadata saja, tanpa nilai
+func (h *Hub) Notify(ctx context.Context, ref Ref, newVersion string) error
+          // injeksi event eksternal (metadata saja; mis. relai pesan Pub/Sub dari BE):
+          // dedupe versi → re-fetch ciphertext → update cache → fan-out — sama dengan jalur Watcher
 func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator) error // ke semua adaptor ber-Writer
+func (h *Hub) Relay(ctx context.Context, from, to Ref) error
+          // zero-plaintext: pindahkan ciphertext antar adaptor (sync/migrasi/backup) tanpa dekripsi
 ```
 
 Sumber kunci envelope pluggable — sepenuhnya milik integrator (BE mengatur
@@ -83,35 +90,46 @@ type KeyProvider interface {
 Alur data di Hub — adaptor tidak pernah melihat plaintext:
 
 ```text
-Get:  cache ciphertext hit? ──ya──> envelope.Open (AAD = Ref) → *Secret (plaintext, locked)
-      │ no
-      └─> adaptor.Get (vault call) → simpan ciphertext di cache → Open → *Secret
-Put:  Generator → plaintext (locked) → envelope.Seal (AAD = Ref) → adaptor.Put (ciphertext)
-      → update cache + notify subscriber (reason: rotate-push)
+Execute: cache hit? ──ya──> envelope.Open (AAD = key) → op.Run(plain, in) di enclave
+         │ no               → wipe plain → kembalikan hasil jadi ke BE
+         └─> adaptor.Get (vault call) → simpan ciphertext di cache → Open → op.Run → wipe → hasil
+Put:     Generator → plaintext (locked) → envelope.Seal (AAD = key) → adaptor.Put (ciphertext)
+         → update cache + notify subscriber (metadata saja)
+Relay:   adaptor.Get(from) ciphertext → adaptor.Put(to) ciphertext — enclave tidak dibuka
 ```
 
-`*Secret` membungkus `internal/locked.Buffer`:
+`*Secret` adalah tipe INTERNAL (tidak diekspor) — plaintext tidak pernah
+menyentuh API publik:
 
 ```go
-type Secret struct{ /* buffer terkunci + versi + adaptor asal */ }
-func (s *Secret) Reveal(fn func(plain []byte) error) error // akses plaintext scopped
-func (s *Secret) Destroy() error                           // wipe + munmap + clear finalizer
-func (s *Secret) Version() string
-// sengaja TIDAK ADA: String(), Bytes(), GoString() — mencegah secret lolos.
+// internal: buffer terkunci + versi + adaptor asal
+func (s *Secret) reveal(fn func(plain *Buffer) error) error // dipakai hub saja, untuk menjalankan OpAdaptor
+func (s *Secret) destroy() error                            // wipe + munmap + clear finalizer
+// sengaja TIDAK ADA di API publik: Get, Reveal, String(), Bytes(), GoString()
 ```
 
-**Posisi: module dulu, CLI opsional.** Semua kemampuan (`Get`, `Refresh`,
-`Rotate`, `Subscribe`, `Claim`) hidup di API modul — aplikasi yang
-meng-import bisa memicu rotasi sendiri (cron in-process, admin hook). CLI hanya
-pembungkus tipis — satu `main.go` yang memanggil fungsi modul yang sama — untuk
-cron/systemd eksternal yang tidak bisa import Go module; tidak ada logika kedua.
+**Lifecycle eksekusi (`Execute`):** `plain` di `OpAdaptor.Run` menunjuk
+langsung ke region locked (bukan salinan heap) — plaintext ter-expose hanya
+ke kode op adaptor, hanya selama op berjalan, dan byte tetap di halaman
+terkunci. Setelah `Run` return (atau panic), hub wipe region: menahan
+referensi di luar scope = membaca data yang sudah dihancurkan (fail-closed).
+Op yang mengembalikan plaintext mentah = pelanggaran kontrak adapter
+(terdeteksi review/conformance) — BE hanya berhak menerima hasil jadi.
 
-**Scope: hub berhenti di enkripsi & isolasi.** Hub tidak mengeksekusi
-operasi di luar fungsinya; apa pun yang konsumen lakukan setelah `Reveal`
-adalah domain mereka — tidak ada mekanisme (hook/telemetry) bagi kami untuk
-mengetahuinya, dan kami tidak mendesain dengan menebaknya. Satu pintu keluar
-plaintext = `Reveal`; setelah itu tanggung jawab beralih ke konsumen
-(dinyatakan jujur di PRD §8).
+**Posisi: module dulu, CLI opsional.** Semua kemampuan (`Execute`,
+`Refresh`, `Rotate`, `Subscribe`, `Claim`) hidup di API modul — aplikasi
+yang meng-import bisa memicu rotasi sendiri (cron in-process, admin hook).
+CLI hanya pembungkus tipis — satu `main.go` yang memanggil fungsi modul
+yang sama — untuk cron/systemd eksternal yang tidak bisa import Go module;
+tidak ada logika kedua.
+
+**Scope: hub = penjaga + sandbox eksekusi generik.** BE tidak pernah
+menerima plaintext: konsumensi hanya lewat `Execute` — hub membuka enclave,
+menjalankan `OpAdaptor` yang terdaftar, wipe, mengembalikan hasil. Hub
+tidak mengenal arti operasi (buffer masuk/keluar opaque) dan tidak ada
+mekanisme (hook/telemetry) bagi kami untuk mengetahui apa yang dilakukan
+op di dalam scope. Implementasi op = module adaptor, dibuat pihak ketiga/
+BE sesuai general adaptor (DEC-20261216-123332) — bukan repo.
 
 **Buffer publik untuk pembuat adaptor di luar module:** `secret.NewBuffer(b []byte)`
 menyalin `b` ke locked memori lalu meng-wipe `b`. Ini memungkinkan `Writer.Put`
@@ -138,8 +156,9 @@ func (e *Enclave) Seal(p *Buffer) (*Buffer, error) // plaintext locked -> cipher
 func (e *Enclave) Open(c *Buffer) (*Buffer, error) // ciphertext locked -> plaintext locked
 ```
 
-Seal/Open menerima AAD kanonik dari `Ref` — ciphertext tidak bisa dipindah
-antar ref/backend. `Rewrap(old, new)` = Open + Seal beruntun untuk rotasi
+Seal/Open menerima AAD kanonik = `key` (bukan adaptor) — transplant lintas
+key ditolak; relay lintas backend untuk key yang sama sah tanpa dekripsi.
+`Rewrap(old, new)` = Open + Seal beruntun untuk rotasi
 kunci envelope tanpa menyentuh backend. Rantai pemanggilan satu arah:
 Hub → `internal/envelope` → `internal/locked`; adaptor hanya melihat hasil.
 
@@ -153,20 +172,43 @@ Enclave dipakai untuk kebutuhan cache: snapshot ciphertext disimpan di heap
 biasa, plaintext hanya muncul di locked buffer via `Open` saat dipakai — ini
 jawaban untuk requirement "enc dan decr di-handle isolate".
 
-## 4. Hub — Registry, Default, Watch
+**Alur notifikasi rotasi (backend self-rotate) — 4 pintu masuk event:**
 
-- `Register` menyimpan adaptor + hasil capability detection (type assertion
-  ke `Watcher`, `Versioner`, `Writer`, `Rotator`, `CryptoAdaptor`) sekali
-  saja. **General adaptor, satu registry**: peran ditentukan capability —
-  peran vault minimal `Get`, peran crypto minimal `WrapDEK`/`UnwrapDEK`.
-  Semua implementasi dibuat pihak ketiga; repo hanya menyertakan fake
-  adaptor + `adaptortest` conformance kit.
+```text
+[Backend rotate mandiri]
+  1. pull subscription  : OpAdaptor/Adaptor menarik pesan Pub/Sub (tanpa
+                          endpoint publik — bekerja di belakang NAT) [direkomendasikan]
+  2. push subscription  : POST ke notify_port (server net/http milik hub/adaptor)
+  3. injeksi eksternal  : BE relai pesan (metadata) via hub.Notify(ctx, ref, ver)
+  4. polling fallback   : hub poll loop — Versioner, interval+jitter
+        └──────────────────┬──────────────────────────────┘
+                           ▼
+        channel secret.Event{Ref, NewVersion, Reason} / Notify()
+                           ▼
+[Hub watcher loop: dedupe versi → adaptor.Get ciphertext → update cache
+ → fan-out Event (metadata, tanpa nilai) ke subscriber → wipe buffer lama]
+                           ▼
+[BE: konsumen ambil hasil via Execute — enclave open ciphertext fresh]
+```
+
+GSM: pesan Pub/Sub berisi metadata (secret path, version, tipe perubahan) —
+bukan nilai. Tanpa `Watcher` dan tanpa `Versioner` → hanya `Refresh`
+on-demand + TTL cache; adaptor tetap valid.
+
+- `Register`/`RegisterOp` menyimpan adaptor + hasil capability detection
+  (type assertion ke `Watcher`, `Versioner`, `Writer`, `Rotator`,
+  `CryptoAdaptor`) sekali saja. **General adaptor, satu registry**: peran
+  ditentukan capability — peran vault minimal `Get`, peran crypto minimal
+  `WrapDEK`/`UnwrapDEK`, peran module (operation) minimal `Run`. Semua
+  implementasi dibuat pihak ketiga; repo hanya menyertakan fake adaptor +
+  `adaptortest` conformance kit.
 - Resolusi `Ref`: `Adaptor == ""` → default; tidak ada default dan tidak
   dispesifikkan → error yang jelas (`ErrNoDefaultAdaptor`).
 - **Watcher loop** (goroutine per ref yang di-watch): channel event dari
   adaptor → dedupe (`NewVersion == cached` → buang, Pub/Sub bisa double-fire)
-  → `Get` ciphertext → `envelope.Open` (plaintext hanya di locked buffer) →
-  swap referensi → fan-out ke subscriber → `Destroy` buffer lama.
+  → `adaptor.Get` ciphertext → `envelope.Open` (plaintext hanya di locked
+  buffer) → swap referensi → fan-out Event (metadata) ke subscriber →
+  `Destroy` buffer lama.
 - **Polling fallback**: adaptor tanpa `Watcher` tapi punya `Versioner` →
   loop interval (config, default 5m, +jitter) bandingkan versi, jalankan
   alur yang sama. Tanpa keduanya → hanya `Get`/`Refresh` on-demand (manager
@@ -211,8 +253,9 @@ opsional (keduanya masuk fungsi core yang sama):
 ```
 secret-adaptor rotate  --config c.json --ref db/password [--target vault,custom]
 secret-adaptor refresh --config c.json --ref db/password
-secret-adaptor get     --config c.json --ref db/password          # stdout, warning pipe
 secret-adaptor watch   --config c.json --ref db/password --exec /reload.sh  # daemon; nilai -> stdin child
+secret-adaptor relay   --config c.json --from gsm:db/password --to vault:db/password
+                       # zero-plaintext: sync/migrasi/backup lintas backend
 secret-adaptor rewrap  --config c.json --key-id k2                # rotasi kunci envelope; backend tak tersentuh
 secret-adaptor doctor  --config c.json                            # cek mlock ulimit, kredensial, konektivitas
 ```
@@ -263,8 +306,10 @@ console backend, kecuali ref ber-policy `plaintext`.
   canary korup, `mlock` gagal → error.
 - **Guard-page test**: jalankan di subprocess; akses out-of-bounds harus
   SIGSEGV (opt-in, tidak masuk CI default).
-- **Integration fake adaptor** (in-memory, di `secret/`): rotate fan-out,
-  notify → subscriber dapat buffer baru & lama ter-wipe, polling fallback.
+- **Integration fake adaptor** (in-memory, di `adaptortest/`): rotate
+  fan-out, notify → subscriber dapat Event metadata; `Execute` → op melihat
+  plaintext scoped, BE menerima hasil jadi, buffer lama ter-wipe, polling
+  fallback.
 - **Integration backend**: menjadi tanggung jawab repo adaptor masing-masing
   (butuh kredensial produksi) — di repo kita hanya conformance kit + fake.
 - **Race**: `go test -race` pada subscriber/watcher; subscriber panik/timeout.
@@ -278,7 +323,7 @@ console backend, kecuali ref ber-policy `plaintext`.
 | Capability interface + type assertion | Satu interface besar (god interface) | Adaptor read-only tetap 2 method; tambah kemampuan = tambah interface, core tidak berubah |
 | Core stdlib murni, SDK di adaptor | Satu package semua SDK | Dependency backend tidak bocor ke pemakai yang tidak butuh; requirement #4 |
 | `internal/locked` implementasi sendiri (x/sys) | Langsung `awnumar/memguard` | Kontrol penuh + dep minimum di v1; pembungkus menjadikannya swappable; memguard bukan framework sehingga adopsi nanti tidak melanggar requirement #4 |
-| `Reveal` closure | `Bytes() []byte` / `String()` | Secret tidak bisa lolos diam-diam ke heap/log; tetap jujur soal batas GC (lihat PRD §8) |
+| `OpAdaptor` scope + wipe (plaintext tidak pernah ke BE) | `Reveal`/`Get` publik | API tidak pernah menyerahkan plaintext ke pemanggil; satu-satunya eksposur = kode op di dalam enclave scope, wiped otomatis (juga saat panic) |
 | Config JSON stdlib | YAML/TOML + library parser | Nol dependency di CLI; YAML bisa jadi opsi v2 |
 | Fail-closed pada `mlock` gagal | Fallback ke memori biasa + warning | Requirement #8 eksplisit; fallback diam-diam = pelanggaran kontrak keamanan |
 | Nilai ke child process via stdin | env var / argv | `/proc/<pid>/environ` dan `/proc/<pid>/cmdline` terbaca proses lain di mesin yang sama |

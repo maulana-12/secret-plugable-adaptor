@@ -5,14 +5,16 @@ Milestone `secret-plugable-adaptor`. Detail teknis ada di
 
 ## M1 — Core & Isolasi Memori
 
-- `secret/`: `Ref`, `Event`, `Hub` (Register/SetDefault/Get/Subscribe),
-  cache ciphertext (TTL+LRU — plaintext tidak pernah di-cache), capability
-  detection, resolusi default adaptor, `KeyProvider`.
+- `secret/`: `Ref`, `Event`, `Hub` (Register/RegisterOp/SetDefault/Execute/
+  Subscribe), cache ciphertext (TTL+LRU — plaintext tidak pernah di-cache),
+  capability detection, resolusi default adaptor, `KeyProvider`.
 - `internal/locked/`: locked buffer (mmap+mlock+guard+canary+MADV_DONTDUMP),
   `Wipe` anti-optimisasi, fail-closed saat `mlock` gagal, `Enclave` enc/dec.
 - `internal/envelope/`: format `spa1` + AAD `Ref`; Hub men-Seal sebelum `Put`
   dan men-Open sesudah `Get` — adaptor hanya melihat ciphertext.
-- `*Secret` dengan pola `Reveal` closure, tanpa `String()`.
+- `Execute` + `OpAdaptor`: plaintext tidak pernah keluar dari enclave;
+  `Reveal` internal-only (menjalankan op); BE hanya menerima hasil — tanpa
+  `Get` publik.
 
 **Exit criteria**: contoh `examples/basic` jalan dengan fake adaptor; test wipe
 & fail-closed lulus; fake adaptor membuktikan payload yang lewat adalah
@@ -28,9 +30,10 @@ ciphertext; core bebas SDK backend (test dependency rule).
 - Keyring kunci: `primary` + `retired[]`, rewrap 3 fase (dual-read →
   reencrypt → retire), policy `transition: immediate|duration`
   (precedence ref > adaptor > global).
-- CLI `rotate` (fan-out target, exit-code cron-friendly), `refresh`, `get`,
-  `rewrap` (rotasi kunci envelope tanpa sentuh backend), `doctor`; config
-  JSON; logging tanpa nilai secret.
+- CLI `rotate` (fan-out target, exit-code cron-friendly), `refresh`,
+  `relay` (zero-plaintext: pindah ciphertext antar adaptor untuk
+  sync/migrasi/backup), `rewrap` (rotasi kunci envelope tanpa sentuh
+  backend), `doctor`; config JSON; logging tanpa nilai secret.
 
 **Exit criteria**: cron rotate end-to-end dengan fake adaptor; gagal
 per-target → exit 1; `doctor` mendeteksi ulimit `mlock`.
@@ -43,7 +46,7 @@ per-target → exit 1; `doctor` mendeteksi ulimit `mlock`.
   fan-out subscriber.
 
 **Exit criteria**: perubahan versi backend → subscriber terpanggil dengan
-buffer baru, buffer lama ter-wipe; `go test -race` bersih.
+Event metadata (tanpa nilai); buffer lama ter-wipe; `go test -race` bersih.
 
 ## M4 — Kontrak Adaptor & Ekosistem
 

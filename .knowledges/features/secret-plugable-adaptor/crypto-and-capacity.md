@@ -112,7 +112,7 @@ spot, err := hub.Claim(ctx, hub.SpotRequest{
 if err != nil { /* ctx habis / antrian tidak tergrant */ }
 defer spot.Release()
 
-s, err := spot.Open(ciphertext) // berjalan selama spot dipegang
+out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plaintext tetap di enclave
 ```
 
 - `Claim` (blocking, bounded oleh ctx/deadline) untuk jalur interaktif;

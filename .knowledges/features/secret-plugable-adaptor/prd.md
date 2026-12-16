@@ -60,7 +60,7 @@ Tiga janji utama:
 
 | Persona | Skenario |
 |---|---|
-| Developer aplikasi Go | Import library, register 2 adaptor, set default, `Get` secret, subscribe untuk dapat buffer baru saat rotate |
+| Developer aplikasi Go | Import library, register adaptor + op, set default, `Execute` operasi (terima hasil jadi), subscribe event rotate (metadata) |
 | DevOps/SRE | Cron/systemd timer → `secret-adaptor rotate` (CLI opsional) ATAU aplikasi memicu via `hub.Rotate()`; fan-out ke GSM + Vault + replica |
 | Pembuat adaptor internal | Buat package `adaptor/<nama>` dengan ≤2 method untuk read-only backend, tanpa menyentuh core sama sekali |
 | Platform tim | Jalankan `secret-adaptor watch --exec /reload.sh` sebagai daemon long-running (alternatif cron) |
@@ -73,7 +73,7 @@ Tiga janji utama:
 │  ┌─────────────┐  ┌──────────────────┐  ┌─────────────────────┐  │
 │  │  Hub        │  │  Registry        │  │  internal/locked    │  │
 │  │  - default  │  │  capability det. │  │  locked buffer:     │  │
-│  │  - Get      │  └──────────────────┘  │  mlock+guard+canary │  │
+│  │  - Execute  │  └──────────────────┘  │  mlock+guard+canary │  │
 │  │  - Refresh  │  ┌──────────────────┐  │  wipe + finalizer   │  │
 │  │  - Rotate   │  │  Cache ciphertext│──│  Enclave enc/dec    │  │
 │  │  - Subscribe│  │  heap: TTL + LRU │  │  (plaintext HANYA   │  │
@@ -99,11 +99,12 @@ Tiga janji utama:
 **Dua mode rotasi** (vault pihak ketiga adalah sumber kebenaran; sebagian
 rotate sendiri, sebagian butuh trigger manual):
 
-- **Mode A — vault-managed (default):** vault rotate mandiri → notify native
-  (Pub/Sub / webhook) diterjemahkan `Watcher` menjadi event → hub re-`Get`
-  ciphertext (cache diperbarui) → **Open di enclave** → subscriber menerima
-  `*Secret` baru, buffer lama di-wipe. Tanpa notify native → polling versi
-  (`Versioner`). Aplikasi tidak melakukan apa-apa selain `Get` + `Subscribe`.
+- **Mode A — vault-managed (default):** vault rotate mandiri → notice via 4
+  pintu event (pull subscription Pub/Sub [direkomendasikan], push endpoint,
+  injeksi eksternal `hub.Notify` dari BE, atau polling `Versioner`) →
+  hub re-fetch ciphertext (cache diperbarui) → subscriber menerima Event
+  (metadata); konsumen ambil hasil via `Execute`. Aplikasi tidak melakukan
+  apa-apa selain `Execute` + `Subscribe`.
 - **Mode B — trigger manual:** sebagian vault tidak self-rotate (atau policy
   menuntut rotasi dari aplikasi). Dua pemicu, jalur core identik
   (`gen → seal → Put` → cache diperbarui → subscriber):
@@ -113,15 +114,22 @@ rotate sendiri, sebagian butuh trigger manual):
      fungsi modul yang sama, hanya untuk cron/systemd eksternal yang tidak
      bisa import Go module. Tidak ada logika kedua di CLI.
 
-**Scope & tanggung jawab** — hub adalah penjaga secret: enkripsi, isolasi,
-rotasi. Hub **tidak** mengeksekusi operasi di luar fungsinya; apa pun yang
-konsumen lakukan dengan plaintext adalah domain mereka, set-nya open-ended,
-dan tidak ada mekanisme bagi kami untuk mengetahuinya (tidak ada hook/
-telemetry pada isi `Reveal`; event hanya metadata ref+versi). Satu pintu
-keluar plaintext: `Reveal` (scopped, locked region). Setelah pintu itu,
-tanggung jawab beralih ke konsumen — hub berhenti di situ dan menyatakannya
-eksplisit (§8), karena diam-diam berarti menjanjikan sesuatu yang tidak
-bisa kami penuhi.
+**Jalur ketiga — relay passthrough (zero-plaintext):** hub bisa memindahkan
+ciphertext antar adaptor tanpa dekripsi sama sekali (`hub.Relay(ctx, from,
+to)`): sync antar-vault, migrasi, backup. Karena envelope opaque dan AAD
+di-bind ke key (bukan adaptor), blob yang sama sah disimpan di backend mana
+pun. Di jalur ini lubang plaintext tidak pernah dibuka — hub murni router
+terenkripsi (DEC-20261216-132500).
+
+**Scope & tanggung jawab** — hub adalah penjaga secret + sandbox eksekusi
+generik: enkripsi, isolasi, rotasi, dan menjalankan `OpAdaptor` di dalam
+enclave. BE **tidak pernah menerima plaintext** — konsumensi hanya lewat
+`Execute` yang mengembalikan hasil jadi. Hub tidak mengenal arti operasi
+(buffer masuk/keluar opaque) dan tidak ada mekanisme (hook/telemetry) bagi
+kami untuk mengetahui apa yang dilakukan op di dalam scope; event hanya
+metadata ref+versi. Plaintext hanya ter-expose ke kode op adaptor di dalam
+scope — satu-satunya pihak yang berhak, karena merekalah yang menghitung
+hasil untuk BE (trust boundary op adaptor dijelaskan di §8).
 
 ## 6. Kontrak Adaptor (ringkas)
 
@@ -129,7 +137,7 @@ bisa kami penuhi.
 // WAJIB — cukup ini untuk adaptor read-only.
 type Adaptor interface {
     Name() string
-    Get(ctx context.Context, ref Ref) (*Secret, error) // "how to get"
+    Get(ctx context.Context, ref Ref) ([]byte, error) // "how to get": kembalikan ciphertext envelope
 }
 
 // OPSIONAL — "how to notice rotate" via notify native (GSM Pub/Sub, webhook).
@@ -145,6 +153,13 @@ type Versioner interface {
 // OPSIONAL — dibutuhkan jika ingin dipakai sebagai target cron `rotate`.
 type Writer interface {
     Put(ctx context.Context, ref Ref, value *Buffer) error
+}
+
+// PERAN MODULE ADAPTOR — satu-satunya pihak yang melihat plaintext,
+// di dalam scope eksekusi hub. BE hanya menerima hasil jadi.
+type OpAdaptor interface {
+    Name() string
+    Run(ctx context.Context, plain *Buffer, in *Buffer) (*Buffer, error)
 }
 ```
 
@@ -187,19 +202,20 @@ yang harus eksplisit di config (lihat §7).
 5. **Wipe** — `Destroy()` mengosongkan halaman (pola anti-optimisasi
    compiler) lalu `munmap`; `runtime.SetFinalizer` sebagai jaring pengaman,
    bukan pengganti wipe eksplisit.
-6. **Tidak ada `String()`** — `*Secret` tidak punya representasi string;
-   akses plaintext hanya via pola closure:
-   `s.Reveal(func(plain []byte) error { ... })` — plaintext tidak lolos dari
-   closure, pemakaiannya scopped. Lupa `Destroy` tetap aman-kan oleh
-   finalizer.
+6. **BE tidak pernah menerima plaintext** — tidak ada `Get`/`Reveal` publik
+   dan `*Secret` tidak diekspor; konsumensi hanya `hub.Execute` yang
+   menjalankan `OpAdaptor` di dalam enclave scope: buffer locked, tanpa
+   salinan heap, wipe otomatis setelah op selesai (juga saat panic). Hasil
+   jadi yang kembali ke BE.
 7. **Envelope di tangan Hub, bukan adaptor** — enc/dec adalah monopoli core.
    Sebelum `Put`, Hub men-Seal nilai di enclave; adaptor/SDK backend hanya
    memindahkan ciphertext. Sesudah `Get`, Hub men-Open di enclave dan
    plaintext hanya materialized di locked buffer. Backend tidak pernah tahu
    prosesnya — cukup "dapat data jadi".
 8. **Format envelope + AAD** — `spa1:keyid:dekwrap:nonce:ciphertext:tag`
-   (versi format), AAD di-bind ke Ref (`adaptor/key`) sehingga blob tidak
-   bisa dipindah antar-ref/backend; `keyid` mengaktifkan rotasi kunci
+   (versi format), AAD di-bind ke `key` (bukan adaptor) sehingga transplant
+   lintas key ditolak; lintas backend untuk key yang sama sah — itu dasar
+   relay passthrough zero-plaintext. `keyid` mengaktifkan rotasi kunci
    envelope (`rewrap`) tanpa menyentuh backend. Sumber kunci sepenuhnya
    milik integrator via `KeyProvider` (keyfile/KMS milik mereka) — hub
    **tidak pernah membaca env**; env adalah domain BE yang mengintegrasikan.
@@ -221,9 +237,9 @@ yang harus eksplisit di config (lihat §7).
 | Risiko | Mitigasi |
 |---|---|
 | `mlock` dibatasi `ulimit -l` / butuh `CAP_IPC_LOCK` di container | Fail-closed + pesan error actionable + dokumen setup; CLI punya `doctor` check |
-| Runtime Go dapat menyalin plaintext tanpa kontrol kita — bukan GC memindah objek (GC Go non-moving), melainkan pertumbuhan stack (runtime menyalin stack lama tanpa wipe), spill register saat preemption, dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat salinan di heap; heap swappable dan memory freed tidak di-scrub | Plaintext hanya hidup di region `mmap+mlock` di luar heap (GC tidak menyentuhnya); pola `Reveal` membatasi jendela & mencegah salinan struktural; tanpa `String()`/`Bytes()`/marshal; finalizer wipe sebagai jaring pengaman; didokumentasikan sebagai batas sistem, bukan jaminan absolut |
-| Setelah plaintext keluar dari `Reveal`, penggunaannya adalah tanggung jawab konsumen — hub tidak bisa (dan sengaja tidak) mengawasi/mengakomodasi pola konsumsi apa pun; tidak ada mekanisme bagi kami untuk mengetahuinya | Satu pintu keluar: `Reveal` scopped + API tanpa jalur salinan mudah; test `AllocsPerRun` = 0 alokasi di jalur internal; trust boundary dinyatakan eksplisit, tanpa menebak/mengintip pola konsumen |
-| Salinan di luar proses Go: syscall (`conn.Write`, file I/O) menyalin plaintext ke buffer kernel; stack growth & register spill runtime menghasilkan salinan sesaat di dalam proses | Jendela diperkecil: plaintext eksis hanya selama `Reveal`; tidak ada persistensi; threat model v1 tidak mencakup debugger/ptrace (same-UID) — didokumentasikan eksplisit |
+| Runtime Go dapat menyalin plaintext tanpa kontrol kita — bukan GC memindah objek (GC Go non-moving), melainkan pertumbuhan stack (runtime menyalin stack lama tanpa wipe), spill register saat preemption, dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat salinan di heap; heap swappable dan memory freed tidak di-scrub | Plaintext hanya hidup di region `mmap+mlock` di luar heap (GC tidak menyentuhnya); eksekusi `OpAdaptor` di enclave scope membatasi jendela & mencegah salinan struktural; tanpa `String()`/`Bytes()`/marshal; finalizer wipe sebagai jaring pengaman; didokumentasikan sebagai batas sistem, bukan jaminan absolut |
+| Plaintext ter-expose ke kode `OpAdaptor` di dalam scope eksekusi — bila BE menulis op sendiri, kode op mereka melihat plaintext secara scopped (kebutuhan fungsional); op yang mengembalikan plaintext mentah = pelanggaran kontrak | Scope + wipe otomatis (juga saat panic); tanpa salinan heap (`AllocsPerRun` = 0 di jalur internal); op pihak ketiga membuat BE buta total; kontrak "hasil jadi saja" diverifikasi review/conformance |
+| Salinan di luar proses Go: syscall (`conn.Write`, file I/O) menyalin plaintext ke buffer kernel; stack growth & register spill runtime menghasilkan salinan sesaat di dalam proses | Jendela diperkecil: plaintext eksis hanya selama `OpAdaptor.Run` di dalam scope; tidak ada persistensi; threat model v1 tidak mencakup debugger/ptrace (same-UID) — didokumentasikan eksplisit |
 | Notify native (GSM Pub/Sub) butuh infra subscriber | Dukung dua mode: push endpoint (net/http) dan polling fallback; adaptor custom cukup webhook |
 | Memori terkunci membatasi jumlah/ukuran secret | Kapasitas dikonfigurasi; cache ciphertext + plaintext hanya saat dipakai |
 | Pub/Sub double-fire / event basi | Dedupe berbasis versi di hub; event bawa `Old/NewVersion` |
@@ -237,8 +253,8 @@ yang harus eksplisit di config (lihat §7).
 2. `secret-adaptor rotate --ref db/password` dijalankan cron: exit 0, versi
    baru terlihat di backend, fan-out terjadi ke semua adaptor ber-`Writer`
    (terbukti dengan fake adaptor di test).
-3. Perubahan versi di backend memicu subscriber in-process terpanggil dengan
-   `*Secret` baru; buffer lama di-wipe (terverifikasi di test).
+3. Perubahan versi di backend memicu subscriber terpanggil dengan Event
+   (metadata ref+versi, tanpa nilai); buffer lama di-wipe (terverifikasi).
 4. `go list -deps` pada core menunjukkan **nol** SDK backend; menambah adaptor
    baru tidak mengubah satu baris pun di core.
 5. Adaptor read-only baru = implement `Name` + `Get` saja, dan compiles tanpa
@@ -259,6 +275,11 @@ yang harus eksplisit di config (lihat §7).
     identik (CLI tidak punya logika rotasi sendiri).
 13. Repo tidak memuat adaptor produksi apa pun — hanya fake adaptor +
     conformance kit; seluruh module bebas SDK pihak ketiga.
+14. Tidak ada path publik ke plaintext: `Execute` mengembalikan hanya hasil;
+    plaintext hanya tersedia di dalam `OpAdaptor.Run` (fake op membuktikan);
+    `Subscribe` hanya metadata.
+15. Relay antar adaptor berjalan tanpa membuka enclave (zero-plaintext);
+    transplant ciphertext lintas key ditolak (AAD key-bound).
 
 ## 10. Pertanyaan Terbuka
 

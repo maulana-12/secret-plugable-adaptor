@@ -18,7 +18,10 @@
     "docs": {
       "title": "Docs",
       "order": 3,
-      "meta": "Dokumen umum"
+      "meta": "Dokumen umum",
+      "docs": {
+        "how-to-make-vault-adapter.md": { "title": "How to: Vault Adapter", "order": 1 }
+      }
     }
   }
 }
