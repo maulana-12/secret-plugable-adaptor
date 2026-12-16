@@ -17,7 +17,10 @@ wilayah memori yang diisolasi.
 Satu kontrak adaptor kecil, dua janji besar:
 
 **1. Plug-anything, framework-free.** Menambah backend secret baru cukup
-membuat satu package adaptor. Untuk backend read-only, itu berarti dua method:
+membuat satu package adaptor **di sisi pemilik backend** — repo ini tidak
+menyertakan adaptor produksi apa pun; yang kami kirim hanya kontrak
+general adaptor + fake/test kit + panduan. Untuk backend read-only,
+kontraknya dua method:
 
 ```go
 type Adaptor interface {
@@ -56,7 +59,7 @@ s.Reveal(func(plain []byte) error { /* pakai plain di sini saja */ return nil })
 | Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
 | Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke ref; kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
 | Kapasitas | budget RAM `≤ 75% × MemAvailable` (fail-closed), worker pool + queue dengan coalescing, Spot API (`Claim`/`TryClaim`) untuk BE yang menunggu atau fail-fast |
-| Kripto pluggable | capability `CryptoAdaptor` (Argon2id, RSA-wrap, KMS) — core tetap hanya AES-256-GCM + HKDF dari stdlib |
+| Kripto pluggable | capability `CryptoAdaptor` (Argon2id, RSA-wrap, KMS — dibuat pihak ketiga) — core tetap hanya AES-256-GCM + HKDF dari stdlib |
 
 ## Arsitektur sekilas
 
@@ -67,10 +70,11 @@ s.Reveal(func(plain []byte) error { /* pakai plain di sini saja */ return nil })
 │         │ (plaintext hanya hidup di sini)          │
 └─────────┼──────────────────────────────────────────┘
           │ kontrak adaptor: payload lewat = opaque
-   ┌──────┴────────┬─────────────────┬──────────────┐
-   ▼               ▼                 ▼              ▼
-adaptor/gsm  adaptor/hashivault  adaptor/customvault  crypto/argon2id
-Get + PubSub  Get + polling      Get + webhook        (CryptoAdaptor)
+   ┌──────────┴───────────────┬──────────────────┐
+   ▼                          ▼                  ▼
+vault adaptor (dibuat      vault adaptor      crypto adaptor
+pihak ketiga): Get +       (dibuat pihak      (dibuat pihak
+notify / poll / push       ketiga): polling   ketiga): WrapDEK/KDF
 ```
 
 Dua mode rotasi (vault pihak ketiga adalah sumber kebenaran):
@@ -91,9 +95,10 @@ internal/locked/          locked buffer + enclave enc/dec (x/sys/unix)
 internal/envelope/        format ciphertext spa1 + rewrap (monopoli core)
 cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
                           get | watch | rewrap | doctor
-adaptor/{gsm,hashivault,customvault}/
-crypto/argon2id/          crypto adaptor referensi
-examples/                 basic, cron-rotate
+adaptortest/              fake adaptor + conformance kit (bukan backend
+                          produksi — adaptor dibuat pihak ketiga)
+cli/ + cmd/               kit CLI opsional + main contoh perakitan
+examples/                 basic, cron-rotate; panduan adaptor di .knowledges
 ```
 
 ## Status & roadmap
@@ -114,6 +119,9 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
 
 ## Kejujuran engineering
 
+- Scope: hub = enkripsi, isolasi, rotasi. Garansi berakhir di `Reveal` —
+  setelah plaintext keluar dari pintu itu, byte adalah milik konsumen; kami
+  tidak tahu dan tidak perlu tahu apa yang mereka lakukan dengannya.
 - Runtime Go bisa menyalin plaintext tanpa kontrol kita — bukan GC-nya (GC Go
   non-moving), melainkan pertumbuhan stack, spill register saat preemption,
   dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat

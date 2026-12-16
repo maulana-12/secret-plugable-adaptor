@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "decision-history": {
+      "commit": "3588c3b9cc3acc4544041bfd5a6f6b465e91f17a",
+      "computedHash": "34a3e2107e254ea0784343dc2b13e82816290c213f31d102bf418bcfd6f60cd9",
+      "skillPath": "skills/decision-history/SKILL.md",
+      "source": "rachmanzz/decisionskills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

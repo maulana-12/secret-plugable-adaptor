@@ -16,28 +16,26 @@ RAM) ada di `crypto-and-capacity.md`.
 ├── internal/envelope/       Format ciphertext `spa1` (keyid, dekwrap, nonce,
 │                            ct, tag; AAD = Ref) + rewrap. Monopoli core —
 │                            hanya Hub yang memanggil, adaptor tidak pernah.
-├── cmd/secret-adaptor/      CLI OPSIONAL — wrapper tipis di atas API modul
-│                            (tanpa logika sendiri): rotate | refresh | get |
-│                            watch | rewrap | doctor. stdlib flag + json.
-├── adaptor/
-│   ├── gsm/                 Google Secret Manager (SDK google-cloud-go)
-│   │                        Get + Watcher (Pub/Sub notify).
-│   ├── hashivault/          HashiCorp Vault (SDK api)
-│   │                        Get + Versioner (polling; vault tidak punya
-│   │                        push-native untuk secret KV).
-│   └── customvault/         Contoh adaptor custom + server webhook notify
-│                            (net/http stdlib) sebagai referensi pembuat adaptor.
-├── crypto/
-│   └── argon2id/            Crypto adaptor referensi (x/crypto): passphrase
-│                            → KEK via Argon2id; derivasi berjalan dalam
-│                            Spot claim agar hormat budget RAM.
+├── adaptortest/             Fake adaptor (in-memory) + conformance test kit
+│                            untuk adaptor pihak ketiga. Bukan backend produksi.
+├── cli/                     Kit CLI OPSIONAL (Run + subcommands, tanpa logika
+│                            duplikat) — binary final dirakit BE dengan
+│                            adaptor pilihan mereka.
+├── cmd/secret-adaptor/      Main contoh perakitan CLI: rotate | refresh | get
+│                            | watch | rewrap | doctor. stdlib flag + json.
 └── examples/
     ├── basic/               New → Register → SetDefault → Get → Reveal.
     └── cron-rotate/         Config + systemd timer + fan-out replica.
 ```
 
-**Aturan dependensi (di-enforce dengan test):** `secret/` dan
-`internal/locked/` dilarang import SDK backend. `adaptor/*` boleh import
+**Tidak ada adaptor produksi di repo ini.** Adaptor (GSM, HashiCorp Vault,
+custom vault-manager, argon2id, KMS) dibuat pihak ketiga di module mereka —
+repo hanya menyediakan kontrak, fake adaptor, conformance kit, dan panduan
+implementasi (lihat §7).
+
+**Aturan dependensi (di-enforce dengan test):** `secret/`, `internal/locked/`,
+`internal/envelope/`, dan `adaptortest/` dilarang import SDK backend mana pun
+— seluruh module bebas SDK pihak ketiga. Adaptor pihak ketiga boleh import
 `secret/` dan SDK-nya sendiri. Test CI memverifikasi via `go list -deps`.
 
 ## 2. Kontrak Public API (core)
@@ -103,10 +101,17 @@ func (s *Secret) Version() string
 ```
 
 **Posisi: module dulu, CLI opsional.** Semua kemampuan (`Get`, `Refresh`,
-`Rotate`, `Subscribe`, `Claim`) hidup di API modul — aplikasi yang meng-import
-bisa memicu rotasi sendiri (cron in-process, admin hook). CLI hanya pembungkus
-tipis — satu `main.go` yang memanggil fungsi modul yang sama — untuk cron/
-systemd eksternal yang tidak bisa import Go module; tidak ada logika kedua.
+`Rotate`, `Subscribe`, `Claim`) hidup di API modul — aplikasi yang
+meng-import bisa memicu rotasi sendiri (cron in-process, admin hook). CLI hanya
+pembungkus tipis — satu `main.go` yang memanggil fungsi modul yang sama — untuk
+cron/systemd eksternal yang tidak bisa import Go module; tidak ada logika kedua.
+
+**Scope: hub berhenti di enkripsi & isolasi.** Hub tidak mengeksekusi
+operasi di luar fungsinya; apa pun yang konsumen lakukan setelah `Reveal`
+adalah domain mereka — tidak ada mekanisme (hook/telemetry) bagi kami untuk
+mengetahuinya, dan kami tidak mendesain dengan menebaknya. Satu pintu keluar
+plaintext = `Reveal`; setelah itu tanggung jawab beralih ke konsumen
+(dinyatakan jujur di PRD §8).
 
 **Buffer publik untuk pembuat adaptor di luar module:** `secret.NewBuffer(b []byte)`
 menyalin `b` ke locked memori lalu meng-wipe `b`. Ini memungkinkan `Writer.Put`
@@ -151,7 +156,11 @@ jawaban untuk requirement "enc dan decr di-handle isolate".
 ## 4. Hub — Registry, Default, Watch
 
 - `Register` menyimpan adaptor + hasil capability detection (type assertion
-  ke `Watcher`, `Versioner`, `Writer`, `Rotator`) sekali saja.
+  ke `Watcher`, `Versioner`, `Writer`, `Rotator`, `CryptoAdaptor`) sekali
+  saja. **General adaptor, satu registry**: peran ditentukan capability —
+  peran vault minimal `Get`, peran crypto minimal `WrapDEK`/`UnwrapDEK`.
+  Semua implementasi dibuat pihak ketiga; repo hanya menyertakan fake
+  adaptor + `adaptortest` conformance kit.
 - Resolusi `Ref`: `Adaptor == ""` → default; tidak ada default dan tidak
   dispesifikkan → error yang jelas (`ErrNoDefaultAdaptor`).
 - **Watcher loop** (goroutine per ref yang di-watch): channel event dari
@@ -222,21 +231,30 @@ Config (stdlib `encoding/json`):
 }
 ```
 
-Type-string → constructor dijaga di package `adaptor` (bukan core) supaya
-core tetap bebas SDK. Adaptor eksternal bisa register constructor-nya sendiri
-kalau membangun binary custom.
+Type-string → constructor **tidak di-hardcode di repo** — map type→adaptor
+disuplai BE saat merakit binary dari kit `cli` (Go tidak memuat adaptor
+runtime). Repo tidak menyertakan adaptor mana pun, jadi core & CLI tetap
+bebas SDK.
 
-## 7. Rencana Adaptor Bawaan
+## 7. Panduan Implementasi Adaptor (dibuat pihak ketiga)
 
-| Adaptor | Get | Notice rotate | Rotate push |
+Repo ini TIDAK menyertakan adaptor produksi — pemilik backend yang membuat,
+mengikuti panduan ini (semuanya memindahkan payload **opaque ciphertext**):
+
+| Backend | Get | Notice rotate | Rotate push |
 |---|---|---|---|
-| `adaptor/gsm` | SDK GSM (latest/version) | `Watcher`: Pub/Sub push → endpoint `net/http` di `notify_port` | `Put` via `locations/*/secrets:versions` (add version) |
-| `adaptor/hashivault` | SDK Vault KV v2 | `Versioner`: bandingkan `metadata.version` (polling) | `Put` = tulis versi baru KV |
-| `adaptor/customvault` | HTTP client stdlib ke endpoint | `Watcher`: webhook push (contoh server disertakan) | `Put` sesuai kontrak custom |
+| GSM | SDK google-cloud-go (latest/version) | `Watcher`: Pub/Sub push → endpoint `net/http` di `notify_port` | `Put` via `locations/*/secrets:versions` (add version) |
+| HashiCorp Vault | SDK api, KV v2 | `Versioner`: bandingkan `metadata.version` (polling) | `Put` = tulis versi baru KV |
+| Custom vault-manager | HTTP client stdlib ke endpoint | `Watcher`: webhook push (pola server notify ada di panduan) | `Put` sesuai kontrak custom |
 
-Semua adaptor di atas memindahkan payload **opaque (ciphertext envelope)** —
-tidak tahu isi dan tidak tahu kunci. Konsekuensi: nilai di backend tidak bisa
-dibaca langsung dari console backend, kecuali ref ber-policy `plaintext`.
+Crypto adaptor (argon2id, KMS, RSA-wrap) mengikuti pola yang sama via
+`CryptoAdaptor` — derivasi KDF berjalan dalam Spot claim agar hormat budget
+RAM (lihat `crypto-and-capacity.md` §6–§8).
+
+**Conformance:** pemilik adaptor menjalankan `adaptortest.Conformance(a)` —
+memverifikasi semantik kontrak (Get/Put/version/notify) tanpa kredensial
+produksi. Nilai di backend adalah ciphertext envelope — tidak terbaca dari
+console backend, kecuali ref ber-policy `plaintext`.
 
 ## 8. Testing Strategy
 
@@ -247,8 +265,8 @@ dibaca langsung dari console backend, kecuali ref ber-policy `plaintext`.
   SIGSEGV (opt-in, tidak masuk CI default).
 - **Integration fake adaptor** (in-memory, di `secret/`): rotate fan-out,
   notify → subscriber dapat buffer baru & lama ter-wipe, polling fallback.
-- **Integration backend**: tag `integration`, butuh kredensial env (GSM,
-  Vault) — tidak wajib di CI.
+- **Integration backend**: menjadi tanggung jawab repo adaptor masing-masing
+  (butuh kredensial produksi) — di repo kita hanya conformance kit + fake.
 - **Race**: `go test -race` pada subscriber/watcher; subscriber panik/timeout.
 - **Enforce dependency rule**: test yang mem-parsing `go list -deps ./secret`
   dan menolak SDK backend.
@@ -266,6 +284,7 @@ dibaca langsung dari console backend, kecuali ref ber-policy `plaintext`.
 | Nilai ke child process via stdin | env var / argv | `/proc/<pid>/environ` dan `/proc/<pid>/cmdline` terbaca proses lain di mesin yang sama |
 | Envelope default-on di Hub (adaptor = kurir ciphertext) | Enkripsi di adaptor / plaintext | Satu titik kebenaran keamanan; adaptor tetap minimal ("cukup dapat data jadi"); harga: key bootstrap + break-glass via policy `plaintext` |
 | Cache ciphertext di heap (bukan plaintext) | Cache plaintext / tanpa cache | Vault call mahal (latency, rate limit, biaya); ciphertext aman walau heap kena swap; plaintext tetap on-demand via enclave |
+| Repo tanpa adaptor produksi (kontrak + fake + conformance kit saja) | Bundled adaptors (GSM/Vault/argon) | Nol SDK di seluruh modul & binary; hub kecil sesuai scope ("kita definisikan kontrak, mereka yang buat"); harga: BE merakit binary dengan adaptor pilihan mereka |
 
 ## 10. Milestone → `roadmap/README.md`
 

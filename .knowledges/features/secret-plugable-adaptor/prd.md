@@ -37,12 +37,12 @@ Tiga janji utama:
 
 | # | Requirement | Jawaban desain |
 |---|---|---|
-| 1 | Bisa plug banyak adaptor | Registry adaptor di `Hub`; adaptor = package terpisah; capability detection via type assertion (bukan interface "god") |
+| 1 | Bisa plug banyak adaptor | Registry tunggal di `Hub` (general adaptor); capability detection via type assertion (bukan interface "god"); implementasi dibuat pihak ketiga |
 | 2 | Set default adaptor | `hub.SetDefault("gsm")` + field `default` di config; `Ref.Adaptor == ""` berarti pakai default |
 | 3 | Trigger rotate manual (modul atau cron) | Jalur utama: API modul `hub.Rotate(ctx, ref, gen)`; CLI `secret-adaptor rotate` **opsional** = wrapper tipis untuk cron/systemd eksternal; capability `Writer`/`Rotator`; fan-out ke adaptor replica |
 | 4 | Tidak bergantung framework | Core hanya stdlib; SDK backend hanya di package adaptor masing-masing; CLI pakai `flag`; webhook listener pakai `net/http` (stdlib, bukan framework) |
 | 5 | Mudah digunakan | 3 langkah di library (`New → Register → Get`); satu config JSON; contoh siap jalan |
-| 6 | Adaptor apa pun (GSM/Vault/custom) | Kontrak minimal wajib: `Name()` + `Get()`; opsional: `Watcher`, `Versioner`, `Writer`, `Rotator`. Dokumen "cara buat adaptor" menjadi bagian deliverable |
+| 6 | Adaptor apa pun (GSM/Vault/custom) dibuat oleh pemiliknya | Kita hanya menyediakan kontrak general adaptor + conformance test kit + panduan implementasi; implementasi (SDK backend apa pun) dibuat pihak ketiga di module mereka — repo tidak menyertakan adaptor produksi |
 | 7 | Adaptor menerima notifikasi rotate dari manager | Capability `Watcher` menerjemahkan notify native (GSM Pub/Sub push, webhook) → event hub; fallback polling via `Versioner`; jika manager rotate mandiri (self-rotating) → `Watcher` tidak wajib |
 | 8 | Secret terisolasi di RAM | Locked buffer (mmap + mlock + guard page + canary), anti core-dump, wipe eksplisit + finalizer, enclave enc/dec terisolasi |
 | 9 | Caching sementara (isolate) untuk mengurangi pemanggilan vault | Cache ciphertext di heap (aman karena ter-envelop), TTL+LRU bounded; plaintext tidak pernah di-cache; invalidasi event-driven (notify) / eksplisit (`Refresh`/`Rotate`) |
@@ -88,12 +88,12 @@ Tiga janji utama:
 │         │ kontrak adaptor: payload yang lewat = OPAQUE           │
 └─────────┼────────────────────────────────────────────────────────┘
           │
-   ┌──────┼───────────────┬──────────────────┬───────────────────┐
-   │      ▼               ▼                  ▼                   │
-   │  adaptor/gsm   adaptor/hashivault   adaptor/customvault     │
-   │  Get + PubSub  Get + polling        Get + webhook notify    │
-   │  notify        (Versioner)          (net/http stdlib)       │
-   └──────────────────────────────────────────────────────────────┘
+   ┌──────┼──────────────────────────┬────────────────────────┐
+   │      ▼                          ▼                        │
+   │  vault adaptor (dibuat          crypto adaptor (dibuat   │
+   │  pihak ketiga): Get +           pihak ketiga): WrapDEK   │
+   │  notify/poll/push               /KDF untuk envelope      │
+   └──────────────────────────────────────────────────────────┘
 ```
 
 **Dua mode rotasi** (vault pihak ketiga adalah sumber kebenaran; sebagian
@@ -112,6 +112,16 @@ rotate sendiri, sebagian butuh trigger manual):
   2. **CLI `secret-adaptor rotate` (opsional)** — pembungkus tipis di atas
      fungsi modul yang sama, hanya untuk cron/systemd eksternal yang tidak
      bisa import Go module. Tidak ada logika kedua di CLI.
+
+**Scope & tanggung jawab** — hub adalah penjaga secret: enkripsi, isolasi,
+rotasi. Hub **tidak** mengeksekusi operasi di luar fungsinya; apa pun yang
+konsumen lakukan dengan plaintext adalah domain mereka, set-nya open-ended,
+dan tidak ada mekanisme bagi kami untuk mengetahuinya (tidak ada hook/
+telemetry pada isi `Reveal`; event hanya metadata ref+versi). Satu pintu
+keluar plaintext: `Reveal` (scopped, locked region). Setelah pintu itu,
+tanggung jawab beralih ke konsumen — hub berhenti di situ dan menyatakannya
+eksplisit (§8), karena diam-diam berarti menjanjikan sesuatu yang tidak
+bisa kami penuhi.
 
 ## 6. Kontrak Adaptor (ringkas)
 
@@ -142,6 +152,20 @@ Capability dideteksi dengan type assertion saat `Register`. Tidak ada adaptor
 yang dipaksa mengimplementasikan semuanya. Jika manager melakukan rotate mandiri
 (self-rotating) dan tidak ada notifikasi, `Watcher`/`Versioner` boleh tidak
 ada — adaptor tetap valid.
+
+**General adaptor — kita mendefinisikan kontraknya, kita TIDAK membuat
+implementasinya.** Satu registry tunggal; peran adaptor ditentukan capability
+yang diimplementasikan, bukan tipe yang kita buat:
+
+| Peran | Capability penentu | Contoh implementasi (dibuat pihak ketiga) |
+|---|---|---|
+| Backend secret (vault) | wajib `Name` + `Get`; opsional `Watcher`, `Versioner`, `Writer`, `Rotator` | GSM, HashiCorp Vault, custom vault-manager |
+| Crypto (module) | `CryptoAdaptor`: `WrapDEK` / `UnwrapDEK` / `KDF` | Argon2id, KMS-provider, RSA-wrap |
+
+Repo ini hanya menyertakan: fake adaptor untuk test, conformance test kit,
+dan panduan implementasi. Sisi *inward* (BE → hub) **bukan adaptor**: BE
+mengimport module dan memakai API langsung (`Get`/`Refresh`/`Rotate`/
+`Subscribe`/`Claim`) — mereka konsumen, bukan plug-in.
 
 **Semantik payload:** yang lewat di `Get`/`Put` adalah payload opaque
 (ciphertext envelope) — bukan plaintext. Hub-lah yang men-Seal sebelum `Put`
@@ -198,6 +222,8 @@ yang harus eksplisit di config (lihat §7).
 |---|---|
 | `mlock` dibatasi `ulimit -l` / butuh `CAP_IPC_LOCK` di container | Fail-closed + pesan error actionable + dokumen setup; CLI punya `doctor` check |
 | Runtime Go dapat menyalin plaintext tanpa kontrol kita — bukan GC memindah objek (GC Go non-moving), melainkan pertumbuhan stack (runtime menyalin stack lama tanpa wipe), spill register saat preemption, dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat salinan di heap; heap swappable dan memory freed tidak di-scrub | Plaintext hanya hidup di region `mmap+mlock` di luar heap (GC tidak menyentuhnya); pola `Reveal` membatasi jendela & mencegah salinan struktural; tanpa `String()`/`Bytes()`/marshal; finalizer wipe sebagai jaring pengaman; didokumentasikan sebagai batas sistem, bukan jaminan absolut |
+| Setelah plaintext keluar dari `Reveal`, penggunaannya adalah tanggung jawab konsumen — hub tidak bisa (dan sengaja tidak) mengawasi/mengakomodasi pola konsumsi apa pun; tidak ada mekanisme bagi kami untuk mengetahuinya | Satu pintu keluar: `Reveal` scopped + API tanpa jalur salinan mudah; test `AllocsPerRun` = 0 alokasi di jalur internal; trust boundary dinyatakan eksplisit, tanpa menebak/mengintip pola konsumen |
+| Salinan di luar proses Go: syscall (`conn.Write`, file I/O) menyalin plaintext ke buffer kernel; stack growth & register spill runtime menghasilkan salinan sesaat di dalam proses | Jendela diperkecil: plaintext eksis hanya selama `Reveal`; tidak ada persistensi; threat model v1 tidak mencakup debugger/ptrace (same-UID) — didokumentasikan eksplisit |
 | Notify native (GSM Pub/Sub) butuh infra subscriber | Dukung dua mode: push endpoint (net/http) dan polling fallback; adaptor custom cukup webhook |
 | Memori terkunci membatasi jumlah/ukuran secret | Kapasitas dikonfigurasi; cache ciphertext + plaintext hanya saat dipakai |
 | Pub/Sub double-fire / event basi | Dedupe berbasis versi di hub; event bawa `Old/NewVersion` |
@@ -231,6 +257,8 @@ yang harus eksplisit di config (lihat §7).
     `Rotate` menginvalidasi dengan benar.
 12. Mode B: `hub.Rotate()` dan CLI `rotate` menjalankan jalur core yang
     identik (CLI tidak punya logika rotasi sendiri).
+13. Repo tidak memuat adaptor produksi apa pun — hanya fake adaptor +
+    conformance kit; seluruh module bebas SDK pihak ketiga.
 
 ## 10. Pertanyaan Terbuka
 

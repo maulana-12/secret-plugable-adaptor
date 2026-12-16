@@ -22,8 +22,9 @@ ciphertext; core bebas SDK backend (test dependency rule).
 
 - Capability `Writer`/`Rotator`, `Generator` (crypto/rand).
 - API modul `hub.Rotate(ctx, ref, gen)` sebagai jalur utama trigger manual;
-  CLI opsional = wrapper tipis di atas fungsi modul yang sama (tanpa logika
-  sendiri); rotate memperbarui cache + notify subscriber.
+  CLI opsional = kit (`cli` package + main contoh) yang dirakit BE dengan
+  adaptor pilihan mereka — wrapper tipis, tanpa logika sendiri; rotate
+  memperbarui cache + notify subscriber.
 - Keyring kunci: `primary` + `retired[]`, rewrap 3 fase (dual-read →
   reencrypt → retire), policy `transition: immediate|duration`
   (precedence ref > adaptor > global).
@@ -44,14 +45,18 @@ per-target → exit 1; `doctor` mendeteksi ulimit `mlock`.
 **Exit criteria**: perubahan versi backend → subscriber terpanggil dengan
 buffer baru, buffer lama ter-wipe; `go test -race` bersih.
 
-## M4 — Adaptor Bawaan
+## M4 — Kontrak Adaptor & Ekosistem
 
-- `adaptor/gsm` (Get + Pub/Sub notify + Put), `adaptor/hashivault`
-  (Get + polling + Put), `adaptor/customvault` (Get + webhook + Put,
-  contoh server notify stdlib).
+- Repo TIDAK menyertakan adaptor produksi (GSM/Vault/custom/argon dibuat
+  pihak ketiga di module mereka).
+- Yang kami kirim: fake adaptor untuk test, conformance test kit
+  (`adaptortest.Conformance`), panduan implementasi per backend
+  (GSM: Pub/Sub notify; Vault: polling KV; custom: webhook) + contoh
+  main() perakitan CLI.
 
-**Exit criteria**: integration test bertag untuk masing-masing; dokumen
-"cara buat adaptor" (≤2 method untuk read-only) selesai.
+**Exit criteria**: conformance kit lulus untuk fake adaptor + minimal satu
+adaptor pihak ketiga uji-coba; panduan "cara buat adaptor" (≤2 method untuk
+read-only) selesai.
 
 ## M5 — Hardening & Dokumentasi
 
@@ -70,8 +75,9 @@ buffer baru, buffer lama ter-wipe; `go test -race` bersih.
   interaktif vs background, background dijeda saat CPU load tinggi.
 - Spot API: `Claim` (menunggu, bounded ctx) / `TryClaim` (fail-fast) /
   `Release`; release otomatis saat panic/cancel; aging anti-starvation.
-- Capability `CryptoAdaptor` + `crypto/argon2id` (derivasi di dalam Spot);
-  core tetap AES-GCM + HKDF (stdlib) saja; hub tidak membaca env.
+- Capability `CryptoAdaptor` (implementasi argon2id/KMS dibuat pihak
+  ketiga; derivasi di dalam Spot); core tetap AES-GCM + HKDF (stdlib)
+  saja; hub tidak membaca env.
 
 **Exit criteria**: simulasi MemAvailable rendah → job diqueue/ditolak
 tanpa OOM; CI guard "core tidak memanggil os.Getenv"; derivasi Argon2

@@ -19,9 +19,8 @@ Metadata (ref, versi, adaptor asal) tetap plaintext di config/log.
 
 - > cap → ditolak dengan error actionable. Envelope ber-chunk (streaming)
   adalah kandidat v2 (lihat §10).
-- JWT dienkripsi **utuh** (`header.payload.signature`). Jika BE memakai JWT
-  sebagai bearer token, ia `Reveal` lalu pakai — plaintext tidak pernah
-  lolos ke log/cache.
+- Payload dienkripsi **utuh** — struktur di dalamnya apa pun itu bukan
+  urusan envelope; hub tidak menafsirkan isi.
 - Nonce 96-bit acak per Seal; nomor versi format di header envelope untuk
   evolusi tanpa migrasi besar-besaran.
 
@@ -33,7 +32,7 @@ Metadata (ref, versi, adaptor asal) tetap plaintext di config/log.
 | Sub-key | **HKDF-SHA256** (stdlib) | Derive DEK per-ref dari master key |
 | Wrap DEK | RSA-OAEP-SHA256 (stdlib), hanya mode provider | RSA **tidak pernah** mengenkripsi nilai (batas plaintext ~446 B @3072-bit, lambat) — hanya membungkus DEK 32 B |
 | Cipher alternatif | ChaCha20-Poly1305 | Untuk mesin tanpa AES-NI — via crypto adaptor, bukan core |
-| KDF passphrase | **Argon2id** | Memory-hard, tahan GPU — via `crypto/argon2id` adaptor (x/crypto), bukan core; derivasi berjalan di dalam Spot claim (default m=64 MiB, t=3, p=4) |
+| KDF passphrase | **Argon2id** | Memory-hard, tahan GPU — via CryptoAdaptor pihak ketiga (x/crypto), bukan core dan bukan repo kita; derivasi berjalan di dalam Spot claim (default m=64 MiB, t=3, p=4) |
 
 Struktur envelope: `spa1|v|keyid|dekwrap|nonce|ct|tag` — `dekwrap` kosong
 pada mode keyfile (DEK = HKDF(master, ref)), berisi DEK ter-wrap pada mode
@@ -64,7 +63,7 @@ Policy per kelas, precedence: **ref > adaptor > global**.
 | Policy | Arti | Cocok untuk |
 |---|---|---|
 | `immediate` | Hard cut: rotate → destroy value lama seketika, tanpa dual-read | Secret ephemeral/high-churn yang konsumennya selalu re-read (password DB hasil cron rotate) |
-| `duration T` | Dual-read + reencrypt dalam window T | Secret yang dipegang banyak konsumer (JWT signing key, shared API key) |
+| `duration T` | Dual-read + reencrypt dalam window T | Secret dengan banyak konsumen yang rollout-nya bertahap |
 
 `immediate` menghemat RAM (tidak ada slot lama+baru berdampingan) dan
 menyederhanakan keyring; `duration` membeli kenyamanan rollout. Default
@@ -132,9 +131,14 @@ s, err := spot.Open(ciphertext) // berjalan selama spot dipegang
 - Capability baru **`CryptoAdaptor`** (namespace terpisah dari secret
   adaptor): `WrapDEK` / `UnwrapDEK` / `KDF`. KMS, RSA-wrap, Argon2, atau
   vendor kripto milik tim lain cukup colok di sini.
+- **Bukan layanan kripto aplikasi** — `CryptoAdaptor` hanya melayani
+  envelope hub sendiri (wrap DEK, KDF kunci). Operasi apa pun di luar
+  enkripsi envelope: domain konsumen — hub tidak menyediakan, tidak tahu,
+  tidak mengakomodasi.
 - Core tetap: AES-256-GCM + HKDF-SHA256 (**keduanya stdlib**) + envelope +
-  policy. Tidak ada x/crypto di core; Argon2 hidup di `crypto/argon2id`
-  (package referensi, terpisah).
+  policy. Tidak ada x/crypto di core; Argon2/KMS hidup di adaptor pihak
+  ketiga — repo tidak menyertakan implementasinya. Default envelope tanpa
+  `CryptoAdaptor` = keyfile + HKDF (stdlib murni).
 - Hub kecil = kontrak kecil: envelope + keyring + spot/queue + admission;
   mekanika kripto berat semuanya di adaptor.
 
