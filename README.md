@@ -12,6 +12,11 @@ wilayah memori yang diisolasi.
 > Status saat ini: **desain**. PRD, detail plan, dan roadmap sudah ditulis di
 > `.knowledges/` — belum ada kode produksi. Lihat [Roadmap](#status--roadmap).
 
+> **Membuat adaptor?** Panduan langkah-demi-langkah ada di
+> [docs/custom-adaptor.md](docs/custom-adaptor.md) — cara membuat **custom
+> vault adaptor** (`Adaptor` + capability opsional) dan **module adapter**
+> (`OpAdaptor`), lengkap dengan conformance kit.
+
 ## What we do in here
 
 Satu kontrak adaptor kecil, dua janji besar:
@@ -105,8 +110,9 @@ cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
                           get | watch | rewrap | doctor
 adaptortest/              fake adaptor + conformance kit (bukan backend
                           produksi — adaptor dibuat pihak ketiga)
+docs/                     panduan custom vault adaptor & module adapter
 cli/ + cmd/               kit CLI opsional + main contoh perakitan
-examples/                 basic, cron-rotate; panduan adaptor di .knowledges
+examples/                 basic, cron-rotate
 ```
 
 ## Status & roadmap
