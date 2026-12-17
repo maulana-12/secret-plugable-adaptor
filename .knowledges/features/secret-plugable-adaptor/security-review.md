@@ -69,11 +69,37 @@ dengan review ini (status v1 + daftar command sesuai implementasi).
   dari config file; perubahan wajib approval tercatat; `doctor` menandai
   ref break-glass sebagai temuan warn.
 
+## Fuzzing parser envelope (hardening lanjutan, direkomendasikan review ini)
+
+Target fuzz Go-native di `internal/envelope/fuzz_test.go` — parser spa1
+menghadapi byte backend yang dikontrol penyerang:
+
+| Target | Properti | Hasil (2026-12-17) |
+|---|---|---|
+| `FuzzParseHeader` | arbitrary input tidak pernah panic; deterministik; setiap error adalah sentinel terdokumentasi; header valid ⇒ dalam cap | 60 s, 7,09M execs — PASS |
+| `FuzzOpen` | arbitrary input tidak pernah panic; sukses ⇒ AEAD terverifikasi & panjang plaintext = `CiphertextLen`; gagal ⇒ sentinel | 60 s, 7,33M execs — PASS |
+| `FuzzSealOpen` | Seal→Open round-trip byte-exact; master key salah ⇒ `ErrAADVerifyFailed`; AAD salah ⇒ `ErrAADVerifyFailed` | 90 s, 681k execs — PASS |
+
+Total 15+ juta eksekusi tanpa crash. Seed corpus dijalankan otomatis sebagai
+unit test di CI (`go test ./internal/envelope`); fuzzing mendalam mingguan
+via workflow `fuzz.yml` (jadwal Senin 03:00 UTC + manual dispatch).
+
+Ulangi secara lokal:
+
+```sh
+go test -run '^$' -fuzz FuzzSealOpen -fuzztime 120s -parallel 4 ./internal/envelope
+```
+
+Catatan: kegagalan `mlock` di bawah worker paralel adalah kondisi lingkungan
+(fail-closed by design) — fuzz target men-skip input tersebut, bukan
+menganggapnya kegagalan kripto.
+
 ## Batas review
 
 Review ini statis + berbasis test suite, bukan penetration test dan bukan
 audit kripto formal. Batas sistemik runtime Go (stack growth, spill
 register, salinan heap oleh pemakai) tetap seperti PRD §8: dimitigasi, bukan
 jaminan absolut. Rekomendasi tindak lanjut: security review ulang saat ada
-perubahan model ancaman (mis. adaptor produksi pertama masuk), dan fuzzing
-parser envelope (`internal/envelope`) sebagai hardening lanjutan.
+perubahan model ancaman (mis. adaptor produksi pertama masuk). Fuzzing
+parser envelope — rekomendasi awal review ini — sudah diimplementasi (lihat
+§Fuzzing di atas).

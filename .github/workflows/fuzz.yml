@@ -1,0 +1,32 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # weekly deep fuzz, Monday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # The spa1 parser faces attacker-controlled backend bytes: fuzz it on a
+      # schedule, not only via the seed corpus that runs in CI's go test.
+      # Locked-RAM exhaustion under parallel workers skips inputs (fail-closed
+      # environment, not a logic failure).
+      - name: FuzzParseHeader
+        run: go test -run '^$' -fuzz FuzzParseHeader -fuzztime 120s -parallel 4 ./internal/envelope
+
+      - name: FuzzOpen
+        run: go test -run '^$' -fuzz FuzzOpen -fuzztime 120s -parallel 4 ./internal/envelope
+
+      - name: FuzzSealOpen
+        run: go test -run '^$' -fuzz FuzzSealOpen -fuzztime 120s -parallel 4 ./internal/envelope
