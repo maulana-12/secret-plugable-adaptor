@@ -441,3 +441,48 @@ func TestHubOptionValidation(t *testing.T) {
 		t.Fatal("zero subscriber timeout must be rejected")
 	}
 }
+
+func TestHubEnvelopeReturnsOpaqueBlob(t *testing.T) {
+	ref := Ref{Key: "db/password"}
+	master := newTestMaster(t)
+	sealed := sealForTest(t, ref, master, "s3cret-value")
+
+	vault := &fakeVault{name: "fake", blobs: map[string][]byte{"db/password": sealed}}
+	hub, err := newTestHub(t, master)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+	if err := hub.Register(vault); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := hub.SetDefault("fake"); err != nil {
+		t.Fatalf("SetDefault: %v", err)
+	}
+
+	// Envelope returns the exact backend bytes without opening them:
+	// zero-plaintext holds even though a KeyProvider is configured.
+	got, err := hub.Envelope(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Envelope: %v", err)
+	}
+	if !bytes.Equal(got, sealed) {
+		t.Fatal("Envelope must return the exact backend bytes")
+	}
+
+	// Absent key fails closed.
+	if _, err := hub.Envelope(context.Background(), Ref{Key: "absent"}); err == nil {
+		t.Fatal("Envelope on absent key must fail")
+	}
+
+	// Unknown adaptor fails closed.
+	if _, err := hub.Envelope(context.Background(), Ref{Adaptor: "nope", Key: "db/password"}); !errors.Is(err, ErrAdaptorNotFound) {
+		t.Fatalf("Envelope unknown adaptor = %v, want ErrAdaptorNotFound", err)
+	}
+
+	// Closed hub fails closed.
+	_ = hub.Close()
+	if _, err := hub.Envelope(context.Background(), ref); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("Envelope on closed hub = %v, want ErrHubClosed", err)
+	}
+}

@@ -373,3 +373,61 @@ func TestCLIDoctorChecksAndZeroEnvASTGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIDoctorFlagsBreakGlassRefs(t *testing.T) {
+	cfgPath := writeTestConfigFile(t, `{
+		"default": "vault",
+		"plaintext_refs": ["vault:legacy/api-key"],
+		"adaptors": { "vault": { "type": "fake" } }
+	}`)
+
+	fake := newCLITestVault("vault")
+	kp, err := secret.NewStaticKeyProvider("k1", testMasterBytes(31))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider: %v", err)
+	}
+	defer func() { _ = kp.Close() }()
+
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"doctor", "--config", cfgPath, "--json",
+	}, Options{
+		Adaptors: map[string]AdaptorFactory{
+			"fake": func(_ context.Context, _ AdaptorConfig) (secret.Adaptor, error) {
+				return fake, nil
+			},
+		},
+		KeyProvider: func(_ context.Context, _ Config) (secret.KeyProvider, error) {
+			return kp, nil
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if code != ExitOK {
+		t.Fatalf("doctor exit code = %d (warn must not fail health); stdout=%s", code, stdout.String())
+	}
+
+	var report DoctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v (raw=%s)", err, stdout.String())
+	}
+	var found *DoctorCheckResult
+	for i := range report.Checks {
+		if report.Checks[i].Name == "break_glass_refs" {
+			found = &report.Checks[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("doctor must report a break_glass_refs check")
+	}
+	if found.Status != "warn" {
+		t.Fatalf("break_glass_refs status = %q, want warn", found.Status)
+	}
+	if !strings.Contains(found.Detail, "legacy/api-key") {
+		t.Fatalf("warn detail must list the declared ref: %q", found.Detail)
+	}
+	if !report.Healthy {
+		t.Fatal("warn-only report must stay healthy")
+	}
+}

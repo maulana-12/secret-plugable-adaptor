@@ -118,6 +118,7 @@ func allSubcommandNames(opts Options) []string {
 	seen := map[string]struct{}{
 		"rotate":  {},
 		"refresh": {},
+		"get":     {},
 		"relay":   {},
 		"rewrap":  {},
 		"doctor":  {},
@@ -174,6 +175,8 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		return runRotate(ctx, args[1:], opts, stdout, stderr, stdin)
 	case "refresh":
 		return runRefresh(ctx, args[1:], opts, stdout, stderr, stdin)
+	case "get":
+		return runGet(ctx, args[1:], opts, stdout, stderr, stdin)
 	case "relay":
 		return runRelay(ctx, args[1:], opts, stdout, stderr, stdin)
 	case "rewrap":

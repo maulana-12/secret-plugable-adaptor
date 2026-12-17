@@ -310,6 +310,35 @@ func (h *Hub) Refresh(ctx context.Context, ref Ref) (bool, error) {
 	return changed, nil
 }
 
+// Envelope returns the opaque bytes stored for ref, fetched straight
+// from the backend adaptor without parsing, opening, or caching them.
+// Zero-plaintext holds by construction: for normal refs the result is
+// the untouched spa1 ciphertext envelope, suitable for inspection,
+// backup, and migration tooling (paired with Relay). For break-glass
+// plaintext-policy refs the backend value may be raw plaintext — the
+// Hub does not inspect or redact it; callers must treat the result as
+// opaque and must never log or display it without explicit operator
+// intent (the CLI get subcommand enforces this with a double
+// confirmation).
+func (h *Hub) Envelope(ctx context.Context, ref Ref) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := h.closedErr(); err != nil {
+		return nil, err
+	}
+
+	adaptor, err := h.reg.resolve(ref)
+	if err != nil {
+		return nil, err
+	}
+	blob, err := adaptor.Get(ctx, ref)
+	if err != nil {
+		return nil, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(ref), adaptor.Name(), err)
+	}
+	return blob, nil
+}
+
 // Subscribe registers a metadata-only event listener for ref (key match;
 // empty adaptor matches the default). Events never carry secret values.
 // Each invocation is bounded by the configured subscriber timeout and

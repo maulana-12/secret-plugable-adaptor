@@ -110,7 +110,7 @@ secret/                   core: Hub, registry, kontrak adaptor, KeyProvider
 internal/locked/          locked buffer + enclave enc/dec (x/sys/unix)
 internal/envelope/        format ciphertext spa1 + rewrap (monopoli core)
 cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
-                          relay | rewrap | watch | doctor
+                          get | relay | rewrap | watch | doctor
 adaptortest/              fake adaptor + conformance kit (bukan backend
                           produksi — adaptor dibuat pihak ketiga)
 docs/                     panduan custom vault adaptor & module adapter

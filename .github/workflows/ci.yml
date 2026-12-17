@@ -39,6 +39,12 @@ jobs:
       - name: Test -race
         run: go test -race ./...
 
+      # M4 exit criterion: a foreign-module adaptor + op adapter (own go.mod,
+      # public API only) must pass the conformance kit unchanged.
+      - name: Third-party adaptor trial (out-of-tree module)
+        run: go test ./...
+        working-directory: examples/adaptor-trial
+
       # deps_guard_test.go (runs inside `go test`) enforces: the core
       # (secret/ + internal/) imports only the Go standard library, and the
       # core never calls os.Getenv / os.LookupEnv. PRD acceptance #4/#13 and

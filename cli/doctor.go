@@ -209,6 +209,18 @@ func evaluateDoctor(ctx context.Context, cfg Config, opts Options, probeRefRaw s
 		}
 	}
 
+	// 7. Flag break-glass plaintext refs (DEC-20261217-090547): they store
+	// raw plaintext in the backend, so every declaration is surfaced as a
+	// warn — each addition must have recorded approval. Ref names are
+	// logical metadata, never secret values.
+	if len(cfg.PlaintextRefs) == 0 {
+		add("break_glass_refs", "ok", "no break-glass plaintext refs declared")
+	} else {
+		add("break_glass_refs", "warn", fmt.Sprintf(
+			"%d break-glass plaintext ref(s) declared (backend stores raw plaintext; require recorded approval): %s",
+			len(cfg.PlaintextRefs), strings.Join(cfg.PlaintextRefs, ", ")))
+	}
+
 	return report
 }
 
