@@ -139,18 +139,18 @@ func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
 }
 
 // EmitEvent broadcasts a metadata-only secret.Event to all active Watch
-// subscribers registered for ev.Ref.Key.
+// subscribers registered for ev.Ref.Key. Sends happen under f.mu so they
+// can never race a stop()-close of a watcher channel.
 func (f *FakeAdaptor) EmitEvent(ev secret.Event) {
 	f.mu.Lock()
 	subs := f.snapshotWatchersLocked(ev.Ref.Key)
-	f.mu.Unlock()
-
 	for _, ch := range subs {
 		select {
 		case ch <- ev:
 		default:
 		}
 	}
+	f.mu.Unlock()
 }
 
 // Get implements secret.Adaptor, returning a defensive copy of the stored
@@ -242,7 +242,6 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 	if f.notifyOnPut {
 		subs = f.snapshotWatchersLocked(ref.Key)
 	}
-	f.mu.Unlock()
 
 	if len(subs) > 0 {
 		ev := secret.Event{
@@ -255,6 +254,8 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 			NewVersion: ver,
 			Reason:     secret.EventNotify,
 		}
+		// Send while holding f.mu: stop() closes channels under the same
+		// lock, so a send can never race a close (send on closed channel).
 		for _, ch := range subs {
 			select {
 			case ch <- ev:
@@ -262,6 +263,7 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 			}
 		}
 	}
+	f.mu.Unlock()
 	return nil
 }
 
@@ -368,7 +370,6 @@ func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error
 		payload: opaque,
 	})
 	subs := f.snapshotWatchersLocked(ref.Key)
-	f.mu.Unlock()
 
 	if len(subs) > 0 {
 		ev := secret.Event{
@@ -381,6 +382,7 @@ func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error
 			NewVersion: newVer,
 			Reason:     secret.EventNotify,
 		}
+		// Send while holding f.mu so a send can never race a stop()-close.
 		for _, ch := range subs {
 			select {
 			case ch <- ev:
@@ -388,6 +390,7 @@ func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error
 			}
 		}
 	}
+	f.mu.Unlock()
 	return newVer, nil
 }
 

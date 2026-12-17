@@ -143,7 +143,11 @@ func allSubcommandNames(opts Options) []string {
 
 // Run executes the CLI kit with args (excluding argv[0]) and returns a process
 // exit code (0 on success, 1 on operational failure, 2 on usage/flag error).
-// Secrets are never written to stdout, stderr, environment variables, or argv.
+// Plaintext never reaches stdout, stderr, environment variables, or argv —
+// with one deliberate exception: `get` writes the opaque ciphertext envelope
+// to stdout or --out by default, and raw plaintext only for break-glass refs
+// declared in config plaintext_refs with the explicit --allow-plaintext flag
+// (DEC-20261217-090607). All status lines are value-free.
 func Run(ctx context.Context, args []string, opts Options) int {
 	if ctx == nil {
 		ctx = context.Background()

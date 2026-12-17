@@ -14,6 +14,7 @@ package trial
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -64,7 +65,9 @@ func New(name, dir string) (*Adaptor, error) {
 func (a *Adaptor) Name() string { return a.name }
 
 func (a *Adaptor) path(key string) string {
-	return filepath.Join(a.dir, filepath.Base(key)+".blob")
+	// Hex-encode the full logical key: filepath.Base would collide keys
+	// such as "a/b" and "b" into one file.
+	return filepath.Join(a.dir, hex.EncodeToString([]byte(key))+".blob")
 }
 
 // Get implements secret.Adaptor: return the stored opaque bytes untouched.
@@ -101,14 +104,13 @@ func (a *Adaptor) Put(_ context.Context, ref secret.Ref, value *secret.Buffer) e
 	version := time.Now().UTC().Format("20060102150405.000000000")
 	a.versions[ref.Key] = version
 	subs := a.snapshotWatchersLocked(ref.Key)
-	a.mu.Unlock()
-
 	a.emit(subs, secret.Event{
 		Ref:        secret.Ref{Adaptor: a.name, Key: ref.Key, Version: version},
 		OldVersion: old,
 		NewVersion: version,
 		Reason:     secret.EventNotify,
 	})
+	a.mu.Unlock()
 	return nil
 }
 
@@ -175,6 +177,10 @@ func (a *Adaptor) snapshotWatchersLocked(key string) []chan secret.Event {
 	return out
 }
 
+// emit sends metadata-only events to watcher channels. It must be called
+// while holding a.mu: stop() closes channels under the same lock, so a send
+// can never race a close (send on closed channel panic). Sends are
+// non-blocking so a slow watcher never stalls the backend.
 func (a *Adaptor) emit(subs []chan secret.Event, ev secret.Event) {
 	for _, ch := range subs {
 		select {
