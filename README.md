@@ -9,8 +9,11 @@ opsional. Core tidak bergantung pada framework maupun SDK backend; nilai
 secret hidup di memori terkunci (locked RAM) dan dienkripsi/dekripsi di dalam
 wilayah memori yang diisolasi.
 
-> Status saat ini: **desain**. PRD, detail plan, dan roadmap sudah ditulis di
-> `.knowledges/` — belum ada kode produksi. Lihat [Roadmap](#status--roadmap).
+> Status saat ini: **v1 terimplementasi** — core, locked-RAM enclave, CLI kit,
+> dan suite milestone M1–M6 sudah ada; `go test -race ./...` hijau dan CI
+> meng-enforce aturan bebas-SDK pada setiap push. Adaptor produksi (GSM,
+> Vault, custom) tetap dibuat pihak ketiga di module mereka. PRD, plan,
+> keputusan, dan roadmap ada di `.knowledges/`. Lihat [Roadmap](#status--roadmap).
 
 > **Membuat adaptor?** Panduan langkah-demi-langkah ada di
 > [docs/custom-adaptor.md](docs/custom-adaptor.md) — cara membuat **custom
@@ -107,7 +110,7 @@ secret/                   core: Hub, registry, kontrak adaptor, KeyProvider
 internal/locked/          locked buffer + enclave enc/dec (x/sys/unix)
 internal/envelope/        format ciphertext spa1 + rewrap (monopoli core)
 cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
-                          get | watch | rewrap | doctor
+                          relay | rewrap | watch | doctor
 adaptortest/              fake adaptor + conformance kit (bukan backend
                           produksi — adaptor dibuat pihak ketiga)
 docs/                     panduan custom vault adaptor & module adapter
@@ -122,6 +125,7 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
 - `features/secret-plugable-adaptor/prd.md` — requirement, arsitektur, model keamanan, acceptance criteria
 - `features/secret-plugable-adaptor/detail-plan.md` — API publik, implementasi locked buffer, trade-off
 - `features/secret-plugable-adaptor/crypto-and-capacity.md` — envelope, rotasi kunci, transition period, queue/spot, budget RAM
+- `features/secret-plugable-adaptor/benchmark-results.md` — hasil pengukuran & validasi target NFR (PRD §10)
 - `roadmap/README.md` — milestone M1–M6 dengan exit criteria:
 
 1. **M1** Core & isolasi memori

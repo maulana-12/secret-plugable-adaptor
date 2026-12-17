@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Informational: locked-RAM tests skip gracefully when mlock is
+      # unavailable; they never fail closed into a false pass.
+      - name: Report memlock limit
+        run: ulimit -l
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Test -race
+        run: go test -race ./...
+
+      # deps_guard_test.go (runs inside `go test`) enforces: the core
+      # (secret/ + internal/) imports only the Go standard library, and the
+      # core never calls os.Getenv / os.LookupEnv. PRD acceptance #4/#13 and
+      # roadmap M6: backend SDKs live exclusively in third-party adaptor
+      # packages, keys are injected via KeyProvider.
+
+      - name: CLI binary size check (< 15 MB, PRD §10)
+        run: |
+          go build -o /tmp/opencode/secret-adaptor ./cmd/secret-adaptor
+          size=$(stat -c%s /tmp/opencode/secret-adaptor)
+          echo "secret-adaptor binary: $size bytes"
+          test "$size" -lt 15728640
