@@ -28,6 +28,7 @@ const (
 	AuditActionRotate      AuditAction = "rotate"
 	AuditActionRelay       AuditAction = "relay"
 	AuditActionRewrap      AuditAction = "rewrap"
+	AuditActionPrune       AuditAction = "prune"
 	AuditActionWatchNotify AuditAction = "watch-notify"
 	AuditActionSpotClaim   AuditAction = "spot-claim"
 	AuditActionClose       AuditAction = "close"
@@ -323,6 +324,10 @@ func auditErrorCode(err error) string {
 		return "hub_closed"
 	case errors.Is(err, ErrWriterNotSupported):
 		return "writer_not_supported"
+	case errors.Is(err, ErrPrunerNotSupported):
+		return "pruner_not_supported"
+	case errors.Is(err, ErrRetentionPolicyNotConfigured):
+		return "retention_policy_not_configured"
 	case errors.Is(err, ErrPlaintextCacheRejected):
 		return "plaintext_cache_rejected"
 	case errors.Is(err, context.Canceled):

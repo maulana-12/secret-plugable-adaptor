@@ -52,10 +52,10 @@ type writeTarget struct {
 	writer  Writer
 }
 
-// resolveWriteTargets resolves the deduplicated list of Writer-capable
-// adaptors for Rotate. When targets is empty, it falls back to ref.Adaptor
+// resolveTargetNames resolves the deduplicated adaptor target names shared
+// by Rotate and Prune. When targets is empty, it falls back to ref.Adaptor
 // or the Hub's configured default adaptor.
-func (h *Hub) resolveWriteTargets(ref Ref, targets []string) ([]writeTarget, error) {
+func (h *Hub) resolveTargetNames(ref Ref, targets []string) ([]string, error) {
 	var names []string
 	if len(targets) == 0 {
 		name := ref.Adaptor
@@ -80,7 +80,17 @@ func (h *Hub) resolveWriteTargets(ref Ref, targets []string) ([]writeTarget, err
 			names = append(names, name)
 		}
 	}
+	return names, nil
+}
 
+// resolveWriteTargets resolves the deduplicated list of Writer-capable
+// adaptors for Rotate. When targets is empty, it falls back to ref.Adaptor
+// or the Hub's configured default adaptor.
+func (h *Hub) resolveWriteTargets(ref Ref, targets []string) ([]writeTarget, error) {
+	names, err := h.resolveTargetNames(ref, targets)
+	if err != nil {
+		return nil, err
+	}
 	resolved := make([]writeTarget, 0, len(names))
 	for _, name := range names {
 		a, err := h.reg.resolve(Ref{Adaptor: name, Key: ref.Key})
@@ -251,6 +261,7 @@ func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator, targets ...str
 			putErrs = append(putErrs, fmt.Errorf("secret: %s: cache update: %w", formatRef(targetRef), err))
 			continue
 		}
+		h.trackRef(wt.name, targetRef.Key)
 
 		h.dispatchEvent(Event{
 			Ref:        targetRef,
@@ -258,6 +269,13 @@ func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator, targets ...str
 			NewVersion: newVersion,
 			Reason:     EventRotatePush,
 		})
+
+		// The write is committed: enforce the configured version retention
+		// on this target now. A retention failure does not undo the new
+		// version; it is reported alongside any Put failures.
+		if err := h.enforceRetention(ctx, targetRef, wt.name); err != nil {
+			putErrs = append(putErrs, err)
+		}
 	}
 
 	return errors.Join(putErrs...)
@@ -328,6 +346,7 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 	if len(blob) > h.cfg.maxPayload {
 		return fmt.Errorf("secret: %s: %w (%d > %d)", formatRef(resolvedFrom), ErrPayloadTooLarge, len(blob), h.cfg.maxPayload)
 	}
+	h.trackRef(srcAdaptor.Name(), srcKey)
 
 	breakGlass := h.isPlaintextRef(dstName, resolvedTo)
 	var keyID string
@@ -358,6 +377,13 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 
 	if err := h.cache.replace(resolvedTo, newVersion, keyID, blob, breakGlass); err != nil {
 		return fmt.Errorf("secret: %s: cache update: %w", formatRef(resolvedTo), err)
+	}
+	h.trackRef(dstName, resolvedTo.Key)
+
+	// The copy is committed: enforce the configured version retention on
+	// the destination so Relay migrations do not accumulate stale versions.
+	if err := h.enforceRetention(ctx, Ref{Adaptor: dstName, Key: dstKey}, dstName); err != nil {
+		return err
 	}
 	return nil
 }

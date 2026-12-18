@@ -166,6 +166,56 @@ Implementasi `Writer` membuat adaptor Anda bisa menjadi target:
 
 Tanpa `Writer`, adaptor tetap valid sebagai backend read-only murni.
 
+#### `Pruner` — primitif retensi versi (kebijakan dipegang Hub)
+
+Backend yang mengizinkan penghapusan versi lama menyediakan dua primitif dan
+mendeklarasikan kebijakan retensinya sendiri lewat `RetentionPolicy()`.
+**Module adaptor mengatur kebijakan; Hub yang mengevaluasi dan mengeksekusi
+penghapusan** — setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)`,
+atau `hub.Prune` manual/cron — untuk menyisakan versi terbaru (latest + versi
+transisi) dan menghapus yang kedaluwarsa:
+
+```go
+// RetentionPolicy adalah kebijakan versi yang dideklarasikan module adaptor.
+// KeepVersions = jendela jumlah; MaxAge = TTL umur; keduanya OR.
+// Nol berarti bound nonaktif; policy nol menonaktifkan pruning (fail-safe).
+type RetentionPolicy struct {
+    KeepVersions int
+    MaxAge       time.Duration
+}
+
+// VersionInfo adalah metadata satu versi backend: id + waktu dibuat
+// (CreatedAt boleh zero bila backend tidak menyediakannya — versi dengan
+// umur tak diketahui tidak pernah dihapus karena umur, fail-safe).
+type VersionInfo struct {
+    ID        string
+    CreatedAt time.Time
+}
+
+// RetentionPolicy mendeklarasikan policy module adaptor ini; Hub membacanya
+// sekali saat Register (bound negatif ditolak).
+func (a *Adaptor) RetentionPolicy() secret.RetentionPolicy
+
+// ListVersions melaporkan versi backend ref, terlama lebih dulu dan
+// terbaru terakhir. Key absen → error + slice nil.
+func (a *Adaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error)
+
+// DeleteVersion menghapus satu versi ref. Versi tak dikenal harus gagal
+// tanpa efek samping.
+func (a *Adaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error
+```
+
+Aturan `Pruner`:
+
+- `RetentionPolicy` berasal dari konfigurasi module adaptor (mis. field di
+  `Config`); Hub tidak punya policy global per ref.
+- `ListVersions` terurut **terlama → terbaru**; id-nya harus bisa dipakai
+  sebagai `Ref.Version` untuk pinned read.
+- `DeleteVersion` boleh berarti soft-delete (Vault KV) atau destroy (GSM) —
+  dokumentasikan pilihan Anda; conformance hanya menuntut versi terhapus
+  tidak ter-list lagi dan pinned read-nya gagal (fail-closed).
+- Tanpa `Pruner`, adaptor tetap valid dan tidak akan pernah dihapus oleh Hub.
+
 #### `Rotator` — rotasi vault-managed
 
 Untuk backend yang **rotate mandiri** (vault yang punya mekanisme rotasi
@@ -268,7 +318,8 @@ produksi — payload yang ditransitkan adalah envelope sintetis yang opaque:
 func TestConformance(t *testing.T) {
 	a := corpvault.New("http://127.0.0.1:0/test", &http.Client{})
 	adaptortest.Conformance(t, a) // Name, GetUnknownKey, + semua capability
-	                              // yang terdeteksi (Writer/Versioner/Rotator/Watcher)
+	                              // yang terdeteksi (Writer/Versioner/Rotator/
+	                              // Pruner/Watcher)
 }
 ```
 
@@ -283,6 +334,8 @@ Untuk test aplikasi tanpa backend sungguhan, pakai `adaptortest.FakeAdaptor`
 - [ ] `Name()` non-empty, tanpa `| \r\n \x00`
 - [ ] Key absen → error + payload nil; `ctx` selalu dihormati
 - [ ] `Put` roundtrip **byte-identical**; `Version` sesudah `Rotate` konsisten
+- [ ] `Pruner` (jika diimplementasikan): list terurut terlama→terbaru,
+      delete idempoten-terhadap-versi-tak-dikenal, kebijakan retensi tetap di Hub
 - [ ] Event `Watch` metadata-only; `stop` idempoten; `ctx` batal menghentikan
 - [ ] SDK backend hanya hidup di package adaptor Anda
 - [ ] Lolos `adaptortest.Conformance`
@@ -443,6 +496,9 @@ func main() {
 		secret.WithKeyProvider(keyProvider),     // kunci envelope
 		secret.WithCache(1024, 5*time.Minute),   // cache ciphertext (default)
 		secret.WithMaxPayloadSize(1<<20),        // default 1 MiB
+		secret.WithPruneInterval(10*time.Minute), // opsional: ticker prune
+		                                         // in-process untuk policy yang
+		                                         // dideklarasikan module adaptor
 		secret.WithSubscriberTimeout(2*time.Second),
 	)
 	if err != nil {
@@ -529,6 +585,7 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `hub.Execute(ctx, ref, op, in)` | jalankan module adapter | `Adaptor` + `OpAdaptor` |
 | `hub.Refresh(ctx, ref)` | paksa re-pull + update cache | `Adaptor` |
 | `hub.Rotate(ctx, ref, gen, targets...)` | generate→seal→push versi baru | `Writer` pada target |
+| `hub.Prune(ctx, ref, targets...)` | enforce `RetentionPolicy` yang dideklarasikan module target seketika (manual/cron), kembalikan id versi terhapus; `WithPruneInterval(d)` menjalankan ticker in-process | `Pruner` pada target |
 | `hub.Relay(ctx, from, to)` | pindah ciphertext antar vault, zero-plaintext | `Writer` pada tujuan, key sama |
 | `hub.Subscribe(ref, fn)` | langganan Event metadata-only | — |
 | `hub.Encrypt/Decrypt/Sign/HMAC/Verify` | crypto-as-a-service gaya KMS | `Adaptor` |
@@ -547,6 +604,8 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `ErrKeyNotFound` | key id envelope tak ter-resolve via `KeyProvider`/keyring |
 | `ErrAADVerifyFailed` | ciphertext dipindah lintas key (transplant ditolak) |
 | `ErrWriterNotSupported` | target Rotate/Relay tidak implement `Writer` |
+| `ErrPrunerNotSupported` | target Prune tidak implement `Pruner` |
+| `ErrRetentionPolicyNotConfigured` | Prune dipanggil tapi tidak ada target yang mendeklarasikan `RetentionPolicy` aktif |
 | `ErrHubClosed` | Hub dipakai setelah `Close` |
 
 Adaptor dan op Anda bebas mengembalikan error sendiri — bungkus dengan

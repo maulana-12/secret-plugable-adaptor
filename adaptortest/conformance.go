@@ -153,6 +153,109 @@ func Conformance(t *testing.T, a secret.Adaptor) {
 		})
 	}
 
+	if p, ok := a.(secret.Pruner); ok {
+		t.Run("Pruner", func(t *testing.T) {
+			policy := p.RetentionPolicy()
+			if policy.KeepVersions < 0 {
+				t.Fatalf("RetentionPolicy.KeepVersions = %d, must be >= 0", policy.KeepVersions)
+			}
+			if policy.MaxAge < 0 {
+				t.Fatalf("RetentionPolicy.MaxAge = %v, must be >= 0", policy.MaxAge)
+			}
+			if !isWriter {
+				// Without a Writer we cannot seed versions; the capability
+				// alone is contract-valid.
+				_, _ = p.ListVersions(ctx, secret.Ref{Adaptor: a.Name(), Key: "adaptortest/conformance-pruner"})
+				return
+			}
+			w := a.(secret.Writer)
+			pruneRef := secret.Ref{Adaptor: a.Name(), Key: "adaptortest/conformance-pruner"}
+			for i := 0; i < 3; i++ {
+				buf, err := secret.NewBuffer(append([]byte(nil), syntheticEnvelope(t)...))
+				if err != nil {
+					t.Skipf("locked memory unavailable: %v", err)
+				}
+				if err := w.Put(ctx, pruneRef, buf); err != nil {
+					t.Fatalf("Put %d: %v", i, err)
+				}
+				_ = buf.Destroy()
+			}
+
+			versions, err := p.ListVersions(ctx, pruneRef)
+			if err != nil {
+				t.Fatalf("ListVersions: %v", err)
+			}
+			if versions == nil {
+				t.Fatal("ListVersions must return a non-nil slice for an existing key")
+			}
+			if len(versions) < 3 {
+				t.Fatalf("ListVersions returned %d versions, want >= 3", len(versions))
+			}
+			seen := make(map[string]struct{}, len(versions))
+			timesKnown := 0
+			for _, info := range versions {
+				if info.ID == "" {
+					t.Fatal("version identifiers must be non-empty")
+				}
+				if _, dup := seen[info.ID]; dup {
+					t.Fatalf("ListVersions returned duplicate version %q", info.ID)
+				}
+				seen[info.ID] = struct{}{}
+				if !info.CreatedAt.IsZero() {
+					timesKnown++
+				}
+			}
+			// When the backend reports creation times they must be
+			// non-decreasing across the oldest-first ordering.
+			if timesKnown == len(versions) {
+				for i := 1; i < len(versions); i++ {
+					if versions[i].CreatedAt.Before(versions[i-1].CreatedAt) {
+						t.Fatalf("CreatedAt decreases between %q and %q", versions[i-1].ID, versions[i].ID)
+					}
+				}
+			}
+
+			// Delete the oldest reported version and verify it disappears.
+			oldest := versions[0].ID
+			if err := p.DeleteVersion(ctx, pruneRef, oldest); err != nil {
+				t.Fatalf("DeleteVersion(%q): %v", oldest, err)
+			}
+			after, err := p.ListVersions(ctx, pruneRef)
+			if err != nil {
+				t.Fatalf("ListVersions after delete: %v", err)
+			}
+			if len(after) != len(versions)-1 {
+				t.Fatalf("ListVersions after delete returned %d versions, want %d", len(after), len(versions)-1)
+			}
+			for _, info := range after {
+				if info.ID == oldest {
+					t.Fatalf("deleted version %q is still listed", oldest)
+				}
+			}
+
+			// A pinned read of the deleted version must fail closed with a
+			// nil payload.
+			blob, err := a.Get(ctx, secret.Ref{Adaptor: a.Name(), Key: pruneRef.Key, Version: oldest})
+			if err == nil {
+				t.Fatal("Get of a deleted version must fail")
+			}
+			if blob != nil {
+				t.Fatal("Get of a deleted version must not return a payload")
+			}
+
+			// Unknown versions and absent keys fail without side effects.
+			if err := p.DeleteVersion(ctx, pruneRef, "adaptortest-no-such-version"); err == nil {
+				t.Fatal("DeleteVersion of an unknown version must fail")
+			}
+			absentRef := secret.Ref{Adaptor: a.Name(), Key: "adaptortest/conformance-pruner-absent"}
+			if absent, err := p.ListVersions(ctx, absentRef); err == nil {
+				t.Fatal("ListVersions on an absent key must return an error")
+			} else if absent != nil {
+				t.Fatal("ListVersions on an absent key must return a nil slice")
+			}
+		})
+	}
+
 	if w, ok := a.(secret.Watcher); ok {
 		t.Run("Watcher", func(t *testing.T) {
 			watchRef := writerRef

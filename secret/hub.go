@@ -53,6 +53,15 @@ type Hub struct {
 	subsMu sync.Mutex
 	subs   []subscription
 	subSeq int
+
+	// knownRefs tracks the refs the Hub has observed (reads and writes) so
+	// the background prune loop knows where retention applies. nil when no
+	// prune interval was configured.
+	knownRefs *refTracker
+	// pruneCancel/pruneDone shut the background prune loop down in Close.
+	// Both nil when the loop was never started; guarded by mu.
+	pruneCancel context.CancelFunc
+	pruneDone   chan struct{}
 }
 
 // New builds a Hub from options.
@@ -61,11 +70,19 @@ func New(opts ...Option) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Hub{
+	h := &Hub{
 		reg:   newRegistry(),
 		cache: newCiphertextCache(cfg.cacheMaxEntries, cfg.cacheTTL),
 		cfg:   cfg,
-	}, nil
+	}
+	if cfg.pruneInterval > 0 {
+		h.knownRefs = newRefTracker(maxTrackedRefs)
+		pruneCtx, pruneCancel := context.WithCancel(context.Background())
+		h.pruneCancel = pruneCancel
+		h.pruneDone = make(chan struct{})
+		go h.pruneLoop(pruneCtx, cfg.pruneInterval, h.pruneDone)
+	}
+	return h, nil
 }
 
 func (h *Hub) closedErr() error {
@@ -161,6 +178,7 @@ func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in []byte) ([]byt
 			return nil, fmt.Errorf("secret: %s: cache: %w", formatRef(ref), err)
 		}
 	}
+	h.trackRef(adaptor.Name(), ref.Key)
 
 	result, runErr := runOp(ctx, opImpl, plain, in)
 	if runErr != nil {
@@ -305,6 +323,7 @@ func (h *Hub) Refresh(ctx context.Context, ref Ref) (bool, error) {
 	if err := h.cache.put(ref, version, keyID, blob, breakGlass); err != nil {
 		return false, fmt.Errorf("secret: %s: cache: %w", formatRef(ref), err)
 	}
+	h.trackRef(adaptor.Name(), ref.Key)
 
 	changed := hadOld && !bytes.Equal(oldEntry.ciphertext, blob)
 	return changed, nil
@@ -336,6 +355,7 @@ func (h *Hub) Envelope(ctx context.Context, ref Ref) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(ref), adaptor.Name(), err)
 	}
+	h.trackRef(adaptor.Name(), ref.Key)
 	return blob, nil
 }
 
@@ -418,7 +438,18 @@ func (h *Hub) Close() error {
 	h.closed = true
 	ring := h.ring
 	h.ring = nil
+	pruneCancel := h.pruneCancel
+	pruneDone := h.pruneDone
+	h.pruneCancel = nil
+	h.pruneDone = nil
 	h.mu.Unlock()
+
+	if pruneCancel != nil {
+		pruneCancel()
+	}
+	if pruneDone != nil {
+		<-pruneDone
+	}
 
 	h.subsMu.Lock()
 	h.subs = nil

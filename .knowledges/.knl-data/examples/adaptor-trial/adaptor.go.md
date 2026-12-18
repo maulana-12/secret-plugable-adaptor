@@ -1,0 +1,16 @@
+# examples/adaptor-trial/adaptor.go
+
+- imports: 0 exact, 36 lazy (8 specifiers unresolved)
+- `Adaptor` (type, line 32)
+- `New` (function, line 46) calls 0 linked, 6 skipped (self-call 2, external-callee 4)
+- `Adaptor.Name` (method, line 65)
+- `Adaptor.path` (method, line 67) calls 0 linked, 2 skipped (external-callee 2)
+- `Adaptor.Get` (method, line 74) calls 1 linked, 4 skipped (external-callee 4)
+- `Adaptor.Put` (method, line 87) calls 3 linked, 10 skipped (local-receiver 6, external-callee 4)
+- `Adaptor.Version` (method, line 118) calls 0 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `Adaptor.Watch` (method, line 130) calls 0 linked, 13 skipped (external-callee 7, local-receiver 6)
+- `Adaptor.snapshotWatchersLocked` (method, line 168) calls 0 linked, 4 skipped (external-callee 4)
+- `Adaptor.emit` (method, line 184)
+- `ReportOp` (type, line 196)
+- `ReportOp.Name` (method, line 199)
+- `ReportOp.Run` (method, line 203) calls 0 linked, 4 skipped (local-receiver 2, external-callee 2)

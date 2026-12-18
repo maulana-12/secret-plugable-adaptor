@@ -1,6 +1,6 @@
 # secret/hub_test.go
 
-- imports: 0 exact, 10 lazy (8 specifiers unresolved)
+- imports: 0 exact, 11 lazy (8 specifiers unresolved)
 - `fixedProvider` (type, line 24)
 - `fixedProvider.KeyID` (method, line 26)
 - `fixedProvider.Load` (method, line 28) calls 1 linked, 1 skipped (external-callee 1)
@@ -22,3 +22,4 @@
 - `TestHubCloseFailClosed` (function, line 358) calls 11 linked, 11 skipped (local-receiver 6, external-callee 5)
 - `TestHubPlaintextBreakGlassPolicy` (function, line 387) calls 5 linked, 25 skipped (external-callee 6, local-receiver 19)
 - `TestHubOptionValidation` (function, line 433) calls 6 linked, 3 skipped (local-receiver 3)
+- `TestHubEnvelopeReturnsOpaqueBlob` (function, line 445) calls 11 linked, 15 skipped (local-receiver 8, external-callee 7)

@@ -17,3 +17,4 @@
 - `TestWebhookDoor` (function, line 229) calls 2 linked, 19 skipped (external-callee 7, local-receiver 12)
 - `TestNativeDoorPumpsWatcherEvents` (function, line 263) calls 5 linked, 21 skipped (external-callee 6, local-receiver 15)
 - `TestRotationWatcherGuards` (function, line 312) calls 3 linked, 10 skipped (external-callee 2, local-receiver 8)
+- `TestNotifyDoorRollsBackDedupeOnFailureAndRejectsInvalidEnvelope` (function, line 333) calls 4 linked, 26 skipped (external-callee 5, local-receiver 21)

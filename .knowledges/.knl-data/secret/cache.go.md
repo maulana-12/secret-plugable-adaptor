@@ -1,6 +1,6 @@
 # secret/cache.go
 
-- imports: 0 exact, 2 lazy (6 specifiers unresolved)
+- imports: 0 exact, 3 lazy (6 specifiers unresolved)
 - `cacheKey` (type, line 25)
 - `makeCacheKey` (function, line 31)
 - `cacheEntry` (type, line 39)

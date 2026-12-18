@@ -1,6 +1,9 @@
 package secret
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+)
 
 // capabilitySet holds the optional adaptor capabilities detected once at
 // registration time via type assertion. Adding a capability to an
@@ -10,6 +13,8 @@ type capabilitySet struct {
 	versioner Versioner
 	writer    Writer
 	rotator   Rotator
+	pruner    Pruner
+	retention RetentionPolicy
 	crypto    CryptoAdaptor
 }
 
@@ -33,16 +38,23 @@ func newRegistry() *registry {
 }
 
 // register stores a vault adaptor and detects its optional capabilities
-// exactly once. Duplicate names are rejected.
+// exactly once. Duplicate names are rejected, as are invalid RetentionPolicy
+// declarations from Pruner-capable adaptors.
 func (r *registry) register(a Adaptor) error {
 	name := a.Name()
+	caps := detectCapabilities(a)
+	if caps.pruner != nil {
+		if err := validateRetentionPolicy(caps.retention); err != nil {
+			return fmt.Errorf("secret: adaptor %q retention policy: %w", name, err)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.adaptors[name]; exists {
 		return ErrDuplicateAdaptor
 	}
 	r.adaptors[name] = a
-	r.capsets[name] = detectCapabilities(a)
+	r.capsets[name] = caps
 	return nil
 }
 
@@ -132,6 +144,10 @@ func detectCapabilities(a Adaptor) capabilitySet {
 	}
 	if ro, ok := a.(Rotator); ok {
 		cs.rotator = ro
+	}
+	if p, ok := a.(Pruner); ok {
+		cs.pruner = p
+		cs.retention = p.RetentionPolicy()
 	}
 	if c, ok := a.(CryptoAdaptor); ok {
 		cs.crypto = c

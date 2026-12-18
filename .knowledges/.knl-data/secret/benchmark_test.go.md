@@ -1,6 +1,6 @@
 # secret/benchmark_test.go
 
-- imports: 0 exact, 10 lazy (9 specifiers unresolved)
+- imports: 0 exact, 11 lazy (9 specifiers unresolved)
 - `benchVault` (type, line 30)
 - `benchVault.Name` (method, line 37)
 - `benchVault.Get` (method, line 39) calls 0 linked, 6 skipped (local-receiver 4, external-callee 2)

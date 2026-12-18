@@ -10,7 +10,40 @@ import (
 // DefaultSubscriberTimeout bounds each subscriber invocation.
 const DefaultSubscriberTimeout = 2 * time.Second
 
-// hubConfig is the immutable Hub configuration assembled from Options.
+// RetentionPolicy is the version retention policy declared by each module
+// adaptor that implements Pruner. The adaptor declares the policy; the Hub
+// owns evaluation and deletion via Pruner.ListVersions/DeleteVersion. At
+// least one constraint must be active for deletion to happen; both together
+// compose with OR semantics: a version is retired when it falls outside the
+// newest KeepVersions window OR when it is older than MaxAge. MaxAge requires
+// the backend to report CreatedAt; versions with unknown age are never
+// deleted for age reasons (fail-safe). A zero policy disables pruning.
+type RetentionPolicy struct {
+	// KeepVersions is the count window: the newest N versions always
+	// survive a prune unless MaxAge expires them.
+	KeepVersions int
+	// MaxAge is the version TTL: versions older than this are retired
+	// even when they sit inside the KeepVersions window.
+	MaxAge time.Duration
+}
+
+// active reports whether the policy would ever delete anything.
+func (p RetentionPolicy) active() bool {
+	return p.KeepVersions > 0 || p.MaxAge > 0
+}
+
+// validateRetentionPolicy rejects negative bounds declared by a module
+// adaptor; zero fields mean "unbounded/disabled".
+func validateRetentionPolicy(p RetentionPolicy) error {
+	if p.KeepVersions < 0 {
+		return fmt.Errorf("KeepVersions must be >= 0, got %d", p.KeepVersions)
+	}
+	if p.MaxAge < 0 {
+		return fmt.Errorf("MaxAge must be >= 0, got %v", p.MaxAge)
+	}
+	return nil
+}
+
 type hubConfig struct {
 	cacheMaxEntries int
 	cacheTTL        time.Duration
@@ -19,6 +52,8 @@ type hubConfig struct {
 	subTimeout      time.Duration
 	plaintextRefs   map[string]struct{}
 	auditLogger     AuditLogger
+	// pruneInterval>0 starts the Hub-owned background prune loop.
+	pruneInterval time.Duration
 }
 
 func defaultHubConfig() hubConfig {
@@ -109,6 +144,27 @@ func WithPlaintextRefs(refs ...Ref) Option {
 			}
 			c.plaintextRefs[plaintextRefKey(ref.Adaptor, ref.Key)] = struct{}{}
 		}
+		return nil
+	}
+}
+
+// WithPruneInterval starts the Hub-owned background prune loop: every
+// interval the Hub retires stale versions for the refs it has seen, using
+// the RetentionPolicy each target module adaptor declares via Pruner.
+// Adaptors without Pruner, or whose declared policy is inactive, are skipped.
+// Because module adaptors register after New, the loop accepts an interval
+// without a policy and is a no-op until a Pruner with an active policy is
+// registered. The loop only touches refs the Hub observed through reads,
+// writes, and Prune, so externally seeded keys enter its scope after their
+// first Hub call. Close stops the loop. Multiple Hub replicas may run it
+// concurrently: deletion is idempotent, duplicate work is harmless.
+// hub.Prune remains the manual catch-up entry point.
+func WithPruneInterval(d time.Duration) Option {
+	return func(c *hubConfig) error {
+		if d <= 0 {
+			return fmt.Errorf("secret: prune interval must be positive, got %v", d)
+		}
+		c.pruneInterval = d
 		return nil
 	}
 }

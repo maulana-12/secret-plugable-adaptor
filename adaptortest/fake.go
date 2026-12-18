@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
 )
@@ -37,14 +38,16 @@ type PutRecord struct {
 }
 
 type versionEntry struct {
-	version string
-	payload []byte
+	version   string
+	createdAt time.Time
+	payload   []byte
 }
 
 // FakeAdaptor is a thread-safe in-memory secret backend implementing
-// secret.Adaptor, secret.Versioner, secret.Watcher, secret.Writer, and
-// secret.Rotator. It records call counts and raw Put payloads so tests can
-// prove that only opaque spa1 ciphertext transits the adaptor boundary.
+// secret.Adaptor, secret.Versioner, secret.Watcher, secret.Writer,
+// secret.Rotator, and secret.Pruner. It records call counts and raw Put
+// payloads so tests can prove that only opaque spa1 ciphertext transits
+// the adaptor boundary.
 type FakeAdaptor struct {
 	mu           sync.RWMutex
 	name         string
@@ -60,10 +63,16 @@ type FakeAdaptor struct {
 	nextWatchID  uint64
 	notifyOnPut  bool
 
+	listCalls   int
+	deleteCalls int
+	policy      secret.RetentionPolicy
+
 	getErr     error
 	putErr     error
 	versionErr error
 	rotateErr  error
+	listErr    error
+	deleteErr  error
 }
 
 // NewFakeAdaptor constructs an empty in-memory FakeAdaptor with the given registry name.
@@ -121,6 +130,30 @@ func (f *FakeAdaptor) SetRotateError(err error) {
 	f.mu.Unlock()
 }
 
+// SetListVersionsError injects an error returned by subsequent ListVersions
+// calls (nil clears).
+func (f *FakeAdaptor) SetListVersionsError(err error) {
+	f.mu.Lock()
+	f.listErr = err
+	f.mu.Unlock()
+}
+
+// SetDeleteVersionError injects an error returned by subsequent DeleteVersion
+// calls (nil clears).
+func (f *FakeAdaptor) SetDeleteVersionError(err error) {
+	f.mu.Lock()
+	f.deleteErr = err
+	f.mu.Unlock()
+}
+
+// SetRetentionPolicy configures the module-declared RetentionPolicy returned
+// by RetentionPolicy. Zero policy (the default) disables Hub pruning.
+func (f *FakeAdaptor) SetRetentionPolicy(policy secret.RetentionPolicy) {
+	f.mu.Lock()
+	f.policy = policy
+	f.mu.Unlock()
+}
+
 // Seed stores payload under key with an explicit or auto-generated version string
 // without incrementing Put call metrics. Returns the assigned version string.
 func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
@@ -132,8 +165,9 @@ func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
 		version = "v" + strconv.FormatUint(f.seq, 10)
 	}
 	f.versions[key] = append(f.versions[key], versionEntry{
-		version: version,
-		payload: bytes.Clone(payload),
+		version:   version,
+		createdAt: time.Now().UTC(),
+		payload:   bytes.Clone(payload),
 	})
 	return version
 }
@@ -229,8 +263,9 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 	}
 
 	f.versions[ref.Key] = append(f.versions[ref.Key], versionEntry{
-		version: ver,
-		payload: copied,
+		version:   ver,
+		createdAt: time.Now().UTC(),
+		payload:   copied,
 	})
 	f.putRecords = append(f.putRecords, PutRecord{
 		Ref:     ref,
@@ -366,8 +401,9 @@ func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error
 	f.seq++
 	newVer := "v" + strconv.FormatUint(f.seq, 10)
 	f.versions[ref.Key] = append(f.versions[ref.Key], versionEntry{
-		version: newVer,
-		payload: opaque,
+		version:   newVer,
+		createdAt: time.Now().UTC(),
+		payload:   opaque,
 	})
 	subs := f.snapshotWatchersLocked(ref.Key)
 
@@ -392,6 +428,84 @@ func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error
 	}
 	f.mu.Unlock()
 	return newVer, nil
+}
+
+// RetentionPolicy implements secret.Pruner, returning the policy this module
+// adaptor declares for Hub-enforced version retention.
+func (f *FakeAdaptor) RetentionPolicy() secret.RetentionPolicy {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.policy
+}
+
+// ListVersions implements secret.Pruner, reporting the stored versions for
+// ref.Key oldest first and newest last, with the recorded creation time. An
+// absent key returns an error and a nil slice.
+func (f *FakeAdaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.listCalls++
+	if f.listErr != nil {
+		return nil, fmt.Errorf("%w: %w", f.listErr, ErrSimulatedFailure)
+	}
+
+	entries := f.versions[ref.Key]
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("%w: key %q", ErrSecretNotFound, ref.Key)
+	}
+	out := make([]secret.VersionInfo, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, secret.VersionInfo{ID: e.version, CreatedAt: e.createdAt})
+	}
+	return out, nil
+}
+
+// DeleteVersion implements secret.Pruner, removing one stored version.
+// Deleting an absent version fails without side effects.
+func (f *FakeAdaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.deleteCalls++
+	if f.deleteErr != nil {
+		return fmt.Errorf("%w: %w", f.deleteErr, ErrSimulatedFailure)
+	}
+
+	entries := f.versions[ref.Key]
+	for i, e := range entries {
+		if e.version == version {
+			f.versions[ref.Key] = append(entries[:i], entries[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: key %q version %q", ErrVersionNotFound, ref.Key, version)
+}
+
+// ListVersionsCalls returns total ListVersions invocations.
+func (f *FakeAdaptor) ListVersionsCalls() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.listCalls
+}
+
+// DeleteVersionCalls returns total DeleteVersion invocations.
+func (f *FakeAdaptor) DeleteVersionCalls() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.deleteCalls
 }
 
 func (f *FakeAdaptor) snapshotWatchersLocked(key string) []chan secret.Event {

@@ -63,6 +63,7 @@ func (h *Hub) keyForRef(ctx context.Context, ref Ref) (*locked.Buffer, error) {
 			return nil, fmt.Errorf("secret: %s: cache: %w", formatRef(ref), err)
 		}
 	}
+	h.trackRef(adaptor.Name(), ref.Key)
 
 	out, err := newLockedBuffer(plain.Len())
 	if err != nil {

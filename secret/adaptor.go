@@ -1,6 +1,9 @@
 package secret
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Adaptor is the required contract for a secret backend (vault role).
 // Implementations are owned by third parties; this repo ships none.
@@ -46,6 +49,42 @@ type Rotator interface {
 	// Rotate asks the backend to produce a new version of ref and
 	// reports the version it created.
 	Rotate(ctx context.Context, ref Ref) (newVersion string, err error)
+}
+
+// VersionInfo is one backend version reported by Pruner.ListVersions.
+// It is metadata only: an identifier plus the backend-reported creation
+// time. CreatedAt may be zero when a backend does not expose it; TTL-based
+// retention then treats that version as unexpired (fail-safe: unknown age
+// is never deleted for age reasons).
+type VersionInfo struct {
+	// ID is the backend version identifier, usable as Ref.Version for
+	// pinned reads.
+	ID string
+	// CreatedAt is the backend-reported creation time (UTC); zero when
+	// unknown.
+	CreatedAt time.Time
+}
+
+// Pruner is the optional capability exposing primitive version listing
+// and version deletion on a backend. The module adaptor declares its own
+// Hub-enforced RetentionPolicy via RetentionPolicy(); the Hub evaluates that
+// policy (keep-N / TTL) and calls these primitives after a successful
+// Rotate/Relay, from Prune, or from the optional WithPruneInterval ticker.
+// The adaptor never deletes versions on its own, and without Pruner the Hub
+// can never delete anything, so an adaptor remains free to be strictly
+// add-only.
+type Pruner interface {
+	// RetentionPolicy declares this module adaptor's retention policy. Zero
+	// bounds disable that bound; a zero policy disables Hub pruning entirely
+	// (fail-safe). Negative bounds are rejected at registration.
+	RetentionPolicy() RetentionPolicy
+	// ListVersions reports the backend versions of ref, oldest first and
+	// newest last. An absent key returns an error and a nil slice. Each
+	// ID must match the one accepted by Ref.Version when pinning a read.
+	ListVersions(ctx context.Context, ref Ref) ([]VersionInfo, error)
+	// DeleteVersion deletes one version of ref. Deleting an absent
+	// version must fail without side effects.
+	DeleteVersion(ctx context.Context, ref Ref, version string) error
 }
 
 // OpAdaptor is the module-adaptor role: the only external party allowed

@@ -228,6 +228,7 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 			return fmt.Errorf("secret: %s: cache replace (caller ref): %w", formatRef(ref), err)
 		}
 	}
+	h.trackRef(adaptor.Name(), resolvedRef.Key)
 
 	// Phase 3: Retire & wipe expired keys.
 	if (opts.RetireOldKey || policy.Mode == TransitionImmediate) && prevKeyID != "" && prevKeyID != targetKeyID {

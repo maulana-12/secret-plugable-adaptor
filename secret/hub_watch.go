@@ -79,6 +79,7 @@ func (w *RotationWatcher) process(ctx context.Context, ref Ref, newVersion strin
 		w.dedupe.forget(ref)
 		return fmt.Errorf("secret: %s: watcher cache: %w", formatRef(ref), err)
 	}
+	w.hub.trackRef(adaptor.Name(), ref.Key)
 
 	w.hub.dispatchEvent(Event{
 		Ref:        ref,

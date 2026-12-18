@@ -65,4 +65,15 @@ var (
 	// ErrAADVerifyFailed is returned when envelope decryption fails AAD
 	// verification, e.g. ciphertext transplanted across keys.
 	ErrAADVerifyFailed = errors.New("secret: envelope AAD verification failed")
+
+	// ErrPrunerNotSupported is returned when retention enforcement targets
+	// an adaptor that does not implement the optional Pruner capability.
+	ErrPrunerNotSupported = errors.New("secret: adaptor does not implement Pruner")
+
+	// ErrRetentionPolicyNotConfigured is returned when retention enforcement
+	// is requested but no targeted Pruner module adaptor declares an active
+	// RetentionPolicy.
+	// Deletion is irreversible, so the policy must come from explicit
+	// configuration, never from an ad-hoc call.
+	ErrRetentionPolicyNotConfigured = errors.New("secret: max-versions retention policy not configured")
 )
