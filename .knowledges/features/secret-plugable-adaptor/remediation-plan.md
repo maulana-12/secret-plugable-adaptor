@@ -7,8 +7,9 @@ Tanggal: 2026-12-21 · Status: **selesai** (lihat Status Eksekusi) · Basis: aud
 
 - `go vet ./...`, `go test ./...`, `go test -race ./secret ./cli ./adaptortest`
   hijau; tidak ada perubahan lokal; repo sinkron `origin/main`.
-- M1–M6 selesai; security review menyatakan 15/15 acceptance criteria PRD §9
-  lulus dan benchmark NFR §10 PASS.
+- M1–M6 selesai; security review v1 menyatakan 15/15 acceptance criteria PRD
+  §9 lulus, lalu review retensi 2026-12-21 menambahkan AC #16 (total 16/16);
+  benchmark NFR §10 PASS.
 - Audit menemukan **satu bug keamanan data (P0)** pada fitur retensi versi
   terbaru (`18f08ea`), plus tiga celah kelengkapan (CLI, knowledge base,
   PRD §11).
@@ -41,6 +42,12 @@ Tanggal: 2026-12-21 · Status: **selesai** (lihat Status Eksekusi) · Basis: aud
   `go test -race ./...` karena test NFR latency/throughput ikut terukur di
   bawah instrumentasi race; test timing NFR kini di-skip hanya pada build
   `-race` (`raceEnabled` build tag), tetap diuji di `go test ./...` non-race.
+- ✅ **Docs audit (2026-12-21)** — README dan seluruh dokumentasi
+  (`docs/custom-adaptor.md`, `.knowledges/README.md`, `map.json`, roadmap,
+  PRD, detail-plan, crypto-and-capacity, glossary, panduan adaptor) ditinjau
+  dan disinkronkan dengan implementasi aktual (command CLI, format `spa1|1|…`,
+  API `RotationWatcher.Notify`, `Pruner`, `New(opts...)`, stdlib `syscall`,
+  M1–M6, tanpa placeholder/tautan basi).
 
 ## P0 — Wajib sebelum release
 

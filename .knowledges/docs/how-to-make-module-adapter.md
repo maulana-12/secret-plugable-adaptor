@@ -99,21 +99,31 @@ func (o *JWTSignOp) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([
 ## 5. Registrasi & pemanggilan
 
 ```go
-hub := secret.New()
-hub.Register(yourvault.New(cfg)) // peran vault (ciphertext courier)
-hub.RegisterOp(myops.JWTSignOp{TTL: 15 * time.Minute})
-hub.RegisterOp(myops.VerifyOp{})
+hub, err := secret.New()
+if err != nil { /* ... */ }
+defer func() { _ = hub.Close() }()
+if err := hub.Register(yourvault.New(cfg)); err != nil { /* ... */ } // peran vault (ciphertext courier)
+if err := hub.RegisterOp(myops.JWTSignOp{TTL: 15 * time.Minute}); err != nil { /* ... */ }
+if err := hub.RegisterOp(myops.VerifyOp{}); err != nil { /* ... */ }
 
 // BE — hanya hasil jadi:
-tok, _ := hub.Execute(ctx, secret.Ref{Key: "svc/jwt-key"}, "jwt-hs256-sign", claimsBytes)
-ok, _ := hub.Execute(ctx, secret.Ref{Key: "users/alice/hash"}, "argon2-verify", candidate)
+tok, err := hub.Execute(ctx, secret.Ref{Key: "svc/jwt-key"}, "jwt-hs256-sign", claimsBytes)
+if err != nil { /* ... */ }
+result, err := hub.Execute(ctx, secret.Ref{Key: "users/alice/hash"}, "argon2-verify", candidate)
+if err != nil { /* ... */ }
+ok := len(result) == 1 && result[0] == 1 // decode []byte hasil jadi sesuai kontrak op
 ```
+
+`Execute` mengembalikan `([]byte, error)`; op Anda yang menentukan format
+hasil jadi (contoh `VerifyOp` mengembalikan `[]byte{1}` atau `[]byte{0}`).
 
 ## 6. Verifikasi
 
-`adaptortest.ConformanceOp(t, op, fakeSecret)` — memverifikasi: plaintext
-yang diterima benar, hasil sesuai, tidak ada panic bocor, wipe berjalan.
-Integration test dengan backend asli = tanggung jawab repo op-mu.
+`adaptortest.ConformanceOp(t, op, fakeSecret)` — memverifikasi: nama valid,
+hasil `Run` ada dan tidak mengandung plaintext sample, serta `Run` pada
+buffer yang sudah di-destroy gagal (fail-closed). Integration test dengan
+backend asli = tanggung jawab repo op-mu. (Panic di `Run` di-recover Hub saat
+`Execute`, tetapi conformance tidak menangkap panic sebagai lulus.)
 
 ## Checklist akhir
 

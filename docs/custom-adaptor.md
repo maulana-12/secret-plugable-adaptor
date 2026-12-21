@@ -38,7 +38,7 @@ type Adaptor interface {
 }
 ```
 
-Aturan yang di-enforce conformance kit:
+Aturan kontrak yang harus dipenuhi (di-enforce conformance kit bila relevan):
 
 - `Name()` **non-empty dan bebas delimiter** — tidak boleh mengandung
   `|`, `\r`, `\n`, `\x00` (dipakai registry dan log value-free).
@@ -209,6 +209,8 @@ Aturan `Pruner`:
 
 - `RetentionPolicy` berasal dari konfigurasi module adaptor (mis. field di
   `Config`); Hub tidak punya policy global per ref.
+- `RetentionPolicy()` dibaca sekali saat `Register`; bound negatif ditolak.
+  Policy nol (`KeepVersions==0 && MaxAge==0`) menonaktifkan pruning.
 - `ListVersions` terurut **terlama → terbaru**; id-nya harus bisa dipakai
   sebagai `Ref.Version` untuk pinned read.
 - **Versi latest selalu dilindungi:** elemen terakhir (`ListVersions`) tidak
@@ -347,7 +349,8 @@ Untuk test aplikasi tanpa backend sungguhan, pakai `adaptortest.FakeAdaptor`
 - [ ] Key absen → error + payload nil; `ctx` selalu dihormati
 - [ ] `Put` roundtrip **byte-identical**; `Version` sesudah `Rotate` konsisten
 - [ ] `Pruner` (jika diimplementasikan): list terurut terlama→terbaru,
-      delete idempoten-terhadap-versi-tak-dikenal, kebijakan retensi tetap di Hub
+      delete versi tak dikenal gagal tanpa efek samping, kebijakan retensi
+      dideklarasikan adaptor dan dieksekusi Hub
 - [ ] Event `Watch` metadata-only; `stop` idempoten; `ctx` batal menghentikan
 - [ ] SDK backend hanya hidup di package adaptor Anda
 - [ ] Lolos `adaptortest.Conformance`
@@ -569,8 +572,8 @@ modul (CLI `secret-adaptor rotate` hanyalah wrapper tipis untuk cron):
 
 ```go
 err := hub.Rotate(ctx, secret.Ref{Key: "service/jwt-key"}, nil, "corpvault")
-// gen nil = secret.DefaultGenerator(); targets opsional — kosong = semua
-// adaptor Writer terdaftar.
+// gen nil = secret.DefaultGenerator(); targets opsional — kosong = ref.Adaptor
+// atau default adaptor; sebut beberapa nama untuk fan-out eksplisit.
 ```
 
 Generator kustom (mis. menghasilkan API key berformat tertentu) tinggal
@@ -597,7 +600,7 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `hub.Execute(ctx, ref, op, in)` | jalankan module adapter | `Adaptor` + `OpAdaptor` |
 | `hub.Refresh(ctx, ref)` | paksa re-pull + update cache | `Adaptor` |
 | `hub.Rotate(ctx, ref, gen, targets...)` | generate→seal→push versi baru | `Writer` pada target |
-| `hub.Prune(ctx, ref, targets...)` | enforce `RetentionPolicy` yang dideklarasikan module target seketika (manual/cron; CLI `secret-adaptor prune`), kembalikan id versi terhapus; versi latest selalu dilindungi dari TTL; `WithPruneInterval(d)` menjalankan ticker in-process | `Pruner` pada target |
+| `hub.Prune(ctx, ref, targets...)` | enforce `RetentionPolicy` yang dideklarasikan module target seketika (manual/cron; CLI `secret-adaptor prune`), kembalikan id versi terhapus; `targets` kosong = `ref.Adaptor`/default; versi latest selalu dilindungi dari TTL; `WithPruneInterval(d)` menjalankan ticker in-process | `Pruner` pada target |
 | `hub.Relay(ctx, from, to)` | pindah ciphertext antar vault, zero-plaintext | `Writer` pada tujuan, key sama |
 | `hub.Subscribe(ref, fn)` | langganan Event metadata-only | — |
 | `hub.Encrypt/Decrypt/Sign/HMAC/Verify` | crypto-as-a-service gaya KMS | `Adaptor` |

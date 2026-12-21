@@ -1,6 +1,6 @@
 # Crypto & Capacity — Envelope, Rotasi Kunci, Spot
 
-Status: draft v1 · Melengkapi `prd.md` dan `detail-plan.md`.
+Status: v1 (terimplementasi) · Melengkapi `prd.md` dan `detail-plan.md`.
 
 Keputusan dasar: **hub tidak pernah membaca env** — env/file/KMS adalah
 domain BE yang mengintegrasikan (mereka yang mengaturnya). Hub hanya
@@ -34,7 +34,9 @@ Metadata (ref, versi, adaptor asal) tetap plaintext di config/log.
 | Cipher alternatif | ChaCha20-Poly1305 | Untuk mesin tanpa AES-NI — via crypto adaptor, bukan core |
 | KDF passphrase | **Argon2id** | Memory-hard, tahan GPU — via CryptoAdaptor pihak ketiga (x/crypto), bukan core dan bukan repo kita; derivasi berjalan di dalam Spot claim (default m=64 MiB, t=3, p=4) |
 
-Struktur envelope: `spa1|v|keyid|dekwrap|nonce|ct|tag` — `dekwrap` kosong
+Struktur envelope: `spa1|1|keyid|dekwrap|nonce|ct|tag` — magic dan versi
+literal, `keyid` teks biasa, field biner (`dekwrap`/`nonce`/`ct`/`tag`)
+base64url; `dekwrap` kosong
 pada mode keyfile (DEK = HKDF(master, ref)), berisi DEK ter-wrap pada mode
 provider. Dua mode ini menjaga core tetap stdlib-only; provider
 (KMS/RSA/Argon2) tinggal colok.
@@ -104,9 +106,9 @@ Semua pekerjaan crypto (Open/Seal/rewrap/KDF) melewati worker pool:
 Spot = klaim kapasitas (RAM slot + antrian worker) sebelum kerja crypto.
 
 ```go
-spot, err := hub.Claim(ctx, hub.SpotRequest{
+spot, err := hub.Claim(ctx, secret.SpotRequest{
     Bytes:    n,
-    Priority: hub.Interactive,
+    Priority: secret.Interactive,
     Deadline: 30 * time.Second,
 })
 if err != nil { /* ctx habis / antrian tidak tergrant */ }
@@ -117,7 +119,7 @@ out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plai
 
 - `Claim` (blocking, bounded oleh ctx/deadline) untuk jalur interaktif;
   FIFO dalam kelas prioritas + **aging** agar background tidak starvation.
-- `TryClaim` (non-blocking) → `ErrNoCapacity` untuk BE yang prefer
+- `TryClaim` (non-blocking) → `ErrCapacityExceeded` untuk BE yang prefer
   fail-fast; pola retry/backoff ditentukan BE sendiri.
 - `Release` otomatis saat panic/ctx-cancel (recover di wrapper) — spot
   tidak pernah bocor.
@@ -132,9 +134,11 @@ out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plai
   adaptor): `WrapDEK` / `UnwrapDEK` / `KDF`. KMS, RSA-wrap, Argon2, atau
   vendor kripto milik tim lain cukup colok di sini.
 - **Bukan layanan kripto aplikasi** — `CryptoAdaptor` hanya melayani
-  envelope hub sendiri (wrap DEK, KDF kunci). Operasi apa pun di luar
-  enkripsi envelope: domain konsumen — hub tidak menyediakan, tidak tahu,
-  tidak mengakomodasi.
+  envelope hub sendiri (wrap DEK, KDF kunci). Di luar envelope, hub
+  menyediakan operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/
+  `HMAC`/`Verify`, gaya KMS) dan `OpAdaptor` untuk operasi berbentuk bisnis
+  yang berjalan di dalam enclave; hub tetap tidak mengenal arti operasi
+  bisnis tersebut.
 - Core tetap: AES-256-GCM + HKDF-SHA256 (**keduanya stdlib**) + envelope +
   policy. Tidak ada x/crypto di core; Argon2/KMS hidup di adaptor pihak
   ketiga — repo tidak menyertakan implementasinya. Default envelope tanpa
@@ -155,12 +159,12 @@ out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plai
 6. Queue penuh: background drop+reschedule; interaktif menunggu ≤ deadline.
 7. Coalesce: N pemanggil untuk ref+versi sama → tepat 1 kali Open.
 
-## 10. Open questions
+## 10. Open questions (sudah dijawab)
 
-- Default perilaku BE saat kapasitas penuh: wait (`Claim`) atau fail-fast
-  (`TryClaim`)? Rekomendasi: interaktif Claim + deadline pendek, batch
-  lewat queue background.
-- Envelope ber-chunk untuk >1 MiB: v1 hard-cap saja, atau langsung
-  didukung?
-- Fase-2 reencrypt dijalankan otomatis setelah rotasi, atau hanya lewat
-  cron `rewrap` eksplisit?
+- **Default perilaku BE saat kapasitas penuh:** fail-fast (`TryClaim`) sebagai
+  default; `Claim` (bounded wait) tersedia untuk jalur interaktif yang
+  sengaja memilih menunggu (DEC-20261217-090547).
+- **Envelope ber-chunk untuk >1 MiB:** v1 tetap hard-cap 1 MiB
+  (`DefaultMaxPayloadSize`); dukungan chunked adalah kandidat v2.
+- **Fase-2 reencrypt:** dilakukan eksplisit lewat `hub.Rewrap` / CLI
+  `rewrap` (mis. cron) per ref — tidak otomatis di belakang rotasi.

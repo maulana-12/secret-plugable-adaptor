@@ -60,9 +60,10 @@ Implement interface tambahan; hub mendeteksinya lewat type assertion saat
 | Capability | Interface | Kapan perlu |
 |---|---|---|
 | `Versioner` | `Version(ctx, ref) (string, error)` | Backend tanpa push notify → fallback polling versi; juga untuk dedupe event |
-| `Watcher` | `Watch(ctx, ref) (<-chan Event, stop func() error, error)` | Backend punya notify native (Pub/Sub pull [direkomendasikan], push, webhook) |
+| `Watcher` | `Watch(ctx, ref) (events <-chan Event, stop func() error, err error)` | Backend punya notify native (Pub/Sub pull [direkomendasikan], push, webhook) |
 | `Writer` | `Put(ctx, ref, value *secret.Buffer) error` | Ingin jadi target rotate push / relay |
-| `Rotator` | `Rotate(ctx, ref) error` | Backend punya endpoint rotate mandiri yang bisa dipicu |
+| `Rotator` | `Rotate(ctx, ref) (string, error)` | Backend punya endpoint rotate mandiri yang bisa dipicu |
+| `Pruner` | `RetentionPolicy() RetentionPolicy` + `ListVersions(ctx, ref) ([]VersionInfo, error)` + `DeleteVersion(ctx, ref, version string) error` | Ingin retensi versi dieksekusi Hub (opt-in; policy dideklarasikan module adaptor) |
 
 ### Watcher (notify native)
 
@@ -70,18 +71,43 @@ Terjemahkan notifikasi backend menjadi `Event` di channel. Hub yang
 melakukan dedupe dan re-fetch — tugasmu hanya meneruskan sinyal:
 
 ```go
+import "sync"
+
 func (a *Adaptor) Watch(ctx context.Context, ref secret.Ref) (<-chan secret.Event, func() error, error) {
+    ctx, cancel := context.WithCancel(ctx)
+    sub, err := a.client.Subscribe(ctx, ref.Key) // mis. Pub/Sub pull / webhook client
+    if err != nil {
+        cancel()
+        return nil, nil, err
+    }
     ch := make(chan secret.Event, 8)
-    sub := a.client.Subscribe(ctx, ref.Key) // mis. Pub/Sub push / webhook
     go func() {
-        for ev := range sub {
-            ch <- secret.Event{Ref: ref, NewVersion: ev.Version, Reason: secret.Notify}
+        defer close(ch)
+        for ev := range sub.Events() {
+            select {
+            // Metadata saja: JANGAN pernah mengirim nilai secret.
+            case ch <- secret.Event{Ref: ref, NewVersion: ev.Version, Reason: secret.EventNotify}:
+            case <-ctx.Done():
+                return
+            }
         }
-        close(ch)
     }()
-    return ch, sub.Close, nil
+    var once sync.Once
+    var stopErr error
+    stop := func() error {
+        once.Do(func() { // stop wajib idempoten (conformance memanggil 2x)
+            cancel()
+            stopErr = sub.Close()
+        })
+        return stopErr
+    }
+    return ch, stop, nil
 }
 ```
+
+`stop` wajib idempoten dan menghentikan pengiriman event; `ctx` batal juga
+menghentikan `Watch`. Channel hanya membawa metadata (`Ref`, versi,
+`Reason`) — tanpa nilai secret. Hub yang melakukan dedupe dan re-fetch.
 
 **GSM — pola notifikasi:** pesan Pub/Sub berisi metadata (secret path,
 version, tipe perubahan), bukan nilai. Dua pola yang didukung:
@@ -89,27 +115,47 @@ version, tipe perubahan), bukan nilai. Dua pola yang didukung:
 1. **Pull subscription (direkomendasikan)** — adaptor menarik pesan dari
    subscription (streaming/poll): tanpa endpoint publik, bekerja di belakang
    NAT/firewall, BE tidak tersentuh. Setiap pesan → `Event{Ref, NewVersion,
-   Reason: Notify}` ke channel.
+   Reason: EventNotify}` ke channel.
 2. **Push / relai BE** — subscription push ke endpoint, atau subscription
-   milik BE yang merelai pesan via `hub.Notify(ctx, ref, version)`. Metadata
-   saja — BE tidak menyentuh nilai secret.
+   milik BE yang merelai pesan via `RotationWatcher.Notify(ctx, ref, version)`
+   (atau webhook `RotationWatcher.NotifyHandler()`). Metadata saja — BE tidak
+   menyentuh nilai secret.
 
 Pattern webhook push: server `net/http` stdlib yang menerima POST notifikasi,
-validasi (auth/HMAC sesuai backend), lalu emit ke channel. Contoh lengkap
-ada di panduan per-backend (lihat `detail-plan.md` §7).
+validasi (auth/HMAC sesuai backend), lalu emit ke channel. Panduan lengkap
+ada di `docs/custom-adaptor.md` dan `detail-plan.md` §7.
 
 ### Writer (rotate push / relay target)
 
 ```go
 func (a *Adaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
-    ct, err := value.Bytes() // ciphertext envelope — jangan isi plaintext
-    if err != nil { return err }
+    var ct []byte
+    if err := value.Reveal(func(raw []byte) error {
+        // Salin keluar dari scope reveal sebelum operasi jaringan;
+        // jangan retain raw setelah fn kembali.
+        ct = append([]byte(nil), raw...)
+        return nil
+    }); err != nil {
+        return err
+    }
     return a.client.AddVersion(ctx, ref.Key, ct) // add-version, JANGAN overwrite-in-place
 }
 ```
 
 **Semantik `Put`:** selalu *add version baru* (GSM-style) bila backend
 mendukung — history rotasi tetap tersedia dan rollback memungkinkan.
+
+### Pruner (retensi versi)
+
+`Pruner` bersifat opt-in. Module adaptor mendeklarasikan
+`RetentionPolicy{KeepVersions, MaxAge}` (OR; nol = bound nonaktif) lewat
+`RetentionPolicy()`, lalu menyediakan `ListVersions` (terurut
+terlama→terbaru; `CreatedAt` non-decreasing, timestamp mundur →
+`ErrInvalidVersionOrder` fail-closed) dan `DeleteVersion` (versi tak dikenal
+gagal tanpa efek samping). Hub yang mengevaluasi policy dan menghapus versi
+setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval`, atau
+`hub.Prune`/CLI `prune`. Versi latest dan versi tanpa `CreatedAt` tidak pernah
+dihapus karena umur. Detail lengkap ada di `docs/custom-adaptor.md` §1.3.
 
 ## 4. Aturan keamanan (wajib)
 
@@ -135,33 +181,47 @@ func TestConformance(t *testing.T) {
 }
 ```
 
-Yang diperiksa: round-trip ciphertext Get/Put, semantik versi, perilaku
-error, dan (bila ada) Watch/Relay. Test integration dengan kredensial
-produksi adalah tanggung jawab repo adaptormu sendiri.
+Yang diperiksa: `Name`, `GetUnknownKey`, dan semantik capability yang
+terdeteksi (`Writer` round-trip ciphertext, `Versioner`/`Rotator`/`Watcher`/
+`Pruner` bila diimplementasikan). Adaptor read-only tanpa capability opsional
+tetap valid. Test integration dengan kredensial produksi adalah tanggung
+jawab repo adaptormu sendiri.
 
 ## 6. Registrasi
 
 **Library (module-first):**
 
 ```go
-hub := secret.New()
-hub.Register(yourvault.New(cfg))     // peran vault
-hub.RegisterOp(myops.New())          // peran module adaptor (opsional)
-hub.SetDefault("yourvault")
+hub, err := secret.New()
+if err != nil { /* ... */ }
+defer func() { _ = hub.Close() }()
+if err := hub.Register(yourvault.New(cfg)); err != nil { /* ... */ } // peran vault
+if err := hub.RegisterOp(myops.New()); err != nil { /* ... */ }    // peran module adaptor (opsional)
+if err := hub.SetDefault("yourvault"); err != nil { /* ... */ }
 
-out, _ := hub.Execute(ctx, secret.Ref{Key: "db/password"}, "your-op", in)
+out, err := hub.Execute(ctx, secret.Ref{Key: "db/password"}, "your-op", in)
 ```
 
 **CLI (perakitan binary):** Go tidak memuat adaptor runtime — kamu merakit
 binary sendiri dari kit `cli` dengan map type→constructor milikmu:
 
 ```go
-// main.go mu
-cli.Run(cli.Options{
-    Adaptors: map[string]func(cfg json.RawMessage) (secret.Adaptor, error){
-        "yourvault": func(raw json.RawMessage) (secret.Adaptor, error) { return New(parse(raw)) },
-    },
-})
+// main.go milikmu
+func main() {
+    ctx := context.Background()
+    opts := cli.Options{
+        Adaptors: map[string]cli.AdaptorFactory{
+            "yourvault": func(ctx context.Context, cfg cli.AdaptorConfig) (secret.Adaptor, error) {
+                return New(parseConfig(cfg.Raw))
+            },
+        },
+        KeyProvider: func(ctx context.Context, cfg cli.Config) (secret.KeyProvider, error) {
+            return secret.NewFileKeyProvider("k1", "/etc/app/envelope.key")
+        },
+        // KeyProviderByID opsional untuk `rewrap --key-id`...
+    }
+    os.Exit(cli.Run(ctx, os.Args[1:], opts))
+}
 ```
 
 ## Checklist akhir

@@ -38,8 +38,16 @@
           "order": 1,
           "title": "PRD"
         },
-        "remediation-plan.md": {
+        "benchmark-results.md": {
           "order": 4,
+          "title": "Benchmark Results"
+        },
+        "security-review.md": {
+          "order": 5,
+          "title": "Security Review"
+        },
+        "remediation-plan.md": {
+          "order": 6,
           "title": "Remediation Plan"
         }
       },

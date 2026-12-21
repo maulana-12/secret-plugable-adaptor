@@ -1,6 +1,6 @@
 # PRD — Secret Plugable Adaptor
 
-Status: draft v1 · Tanggal: 2026-12-16 · Bahasa: ID
+Status: v1 (terimplementasi) · Tanggal: 2026-12-16 · Bahasa: ID
 
 ## 1. Ringkasan
 
@@ -16,7 +16,7 @@ Empat janji utama:
    core tidak pernah diubah. Core 100% stdlib Go.
 2. **Isolasi RAM & BE zero-plaintext** — secret hanya hidup di memori
    terkunci (locked RAM): tidak swap, tidak core-dump, tidak pernah jadi
-   `string`; BE tidak pernah menerima plaintext/kunci — konsumensi lewat
+   `string`; BE tidak pernah menerima plaintext/kunci — konsumsi lewat
    operasi kripto generik bawaan atau `Execute` (OpAdaptor).
 3. **Cache isolat, ciphertext-only** — panggilan ke vault pihak ketiga
    dikurangi cache ciphertext di heap (TTL+LRU); plaintext tidak pernah
@@ -42,11 +42,11 @@ Empat janji utama:
 |---|---|---|
 | 1 | Bisa plug banyak adaptor | Registry tunggal di `Hub` (general adaptor); capability detection via type assertion (bukan interface "god"); implementasi dibuat pihak ketiga |
 | 2 | Set default adaptor | `hub.SetDefault("gsm")` + field `default` di config; `Ref.Adaptor == ""` berarti pakai default |
-| 3 | Trigger rotate manual (modul atau cron) | Jalur utama: API modul `hub.Rotate(ctx, ref, gen)`; CLI `secret-adaptor rotate` **opsional** = wrapper tipis untuk cron/systemd eksternal; capability `Writer`/`Rotator`; fan-out ke adaptor replica |
+| 3 | Trigger rotate manual (modul atau cron) | Jalur utama: API modul `hub.Rotate(ctx, ref, gen, targets...)`; CLI `secret-adaptor rotate` **opsional** = wrapper tipis untuk cron/systemd eksternal; capability `Writer`/`Rotator`; `targets` kosong memakai `ref.Adaptor`/default, daftar eksplisit untuk fan-out ke adaptor replica |
 | 4 | Tidak bergantung framework | Core hanya stdlib; SDK backend hanya di package adaptor masing-masing; CLI pakai `flag`; webhook listener pakai `net/http` (stdlib, bukan framework) |
-| 5 | Mudah digunakan | 3 langkah di library (`New → Register → Get`); satu config JSON; contoh siap jalan |
+| 5 | Mudah digunakan | 3 langkah di library (`New → Register → Execute` atau operasi kripto generik); satu config JSON; contoh siap jalan |
 | 6 | Adaptor apa pun (GSM/Vault/custom) dibuat oleh pemiliknya | Kita hanya menyediakan kontrak general adaptor + conformance test kit + panduan implementasi; implementasi (SDK backend apa pun) dibuat pihak ketiga di module mereka — repo tidak menyertakan adaptor produksi |
-| 7 | Adaptor menerima notifikasi rotate dari manager | Capability `Watcher` menerjemahkan notify native (GSM Pub/Sub push, webhook) → event hub; fallback polling via `Versioner`; jika manager rotate mandiri (self-rotating) → `Watcher` tidak wajib |
+| 7 | Adaptor menerima notifikasi rotate dari manager | Capability `Watcher` menerjemahkan notify native (GSM Pub/Sub pull [direkomendasikan] atau push webhook) → event hub; fallback polling via `Versioner`; jika manager rotate mandiri (self-rotating) → `Watcher` tidak wajib |
 | 8 | Secret terisolasi di RAM | Locked buffer (mmap + mlock + guard page + canary), anti core-dump, wipe eksplisit + finalizer, enclave enc/dec terisolasi |
 | 9 | Caching sementara (isolate) untuk mengurangi pemanggilan vault | Cache ciphertext di heap (aman karena ter-envelop), TTL+LRU bounded; plaintext tidak pernah di-cache; invalidasi event-driven (notify) / eksplisit (`Refresh`/`Rotate`) |
 
@@ -104,15 +104,18 @@ rotate sendiri, sebagian butuh trigger manual):
 
 - **Mode A — vault-managed (default):** vault rotate mandiri → notice via 4
   pintu event (pull subscription Pub/Sub [direkomendasikan], push endpoint,
-  injeksi eksternal `hub.Notify` dari BE, atau polling `Versioner`) →
+  injeksi eksternal `RotationWatcher.Notify` dari BE, atau polling
+  `Versioner`) →
   hub re-fetch ciphertext (cache diperbarui) → subscriber menerima Event
   (metadata); konsumen ambil hasil via `Execute`. Aplikasi tidak melakukan
   apa-apa selain `Execute` + `Subscribe`.
 - **Mode B — trigger manual:** sebagian vault tidak self-rotate (atau policy
   menuntut rotasi dari aplikasi). Dua pemicu, jalur core identik
   (`gen → seal → Put` → cache diperbarui → subscriber):
-  1. **API modul** `hub.Rotate(ctx, ref, gen)` — jalur utama; aplikasi yang
-     meng-import module memicu sendiri (cron in-process, admin hook).
+  1. **API modul** `hub.Rotate(ctx, ref, gen, targets...)` — jalur utama;
+     aplikasi yang meng-import module memicu sendiri (cron in-process, admin
+     hook). `targets` kosong memakai `ref.Adaptor`/default; sebut beberapa
+     nama untuk fan-out eksplisit.
   2. **CLI `secret-adaptor rotate` (opsional)** — pembungkus tipis di atas
      fungsi modul yang sama, hanya untuk cron/systemd eksternal yang tidak
      bisa import Go module. Tidak ada logika kedua di CLI.
@@ -127,7 +130,7 @@ terenkripsi (DEC-20261216-132500).
 **Scope & tanggung jawab** — hub adalah penjaga secret + sandbox eksekusi
 generik: enkripsi, isolasi, rotasi, operasi kripto generik bawaan, dan
 menjalankan `OpAdaptor` di dalam enclave. BE **tidak pernah menerima
-plaintext atau kunci** — konsumensi hanya lewat operasi kripto generik
+plaintext atau kunci** — konsumsi hanya lewat operasi kripto generik
 (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`, gaya KMS: BE tukar data) atau
 `Execute` (OpAdaptor) — keduanya mengembalikan hasil jadi. Hub tidak mengenal
 arti operasi bisnis (buffer masuk/keluar opaque) dan tidak ada mekanisme
@@ -160,6 +163,18 @@ type Writer interface {
     Put(ctx context.Context, ref Ref, value *Buffer) error
 }
 
+// OPSIONAL — trigger rotasi vault-managed (backend membuat versi sendiri).
+type Rotator interface {
+    Rotate(ctx context.Context, ref Ref) (newVersion string, err error)
+}
+
+// OPSIONAL — retensi versi: policy dideklarasikan module adaptor, dieksekusi Hub.
+type Pruner interface {
+    RetentionPolicy() RetentionPolicy
+    ListVersions(ctx context.Context, ref Ref) ([]VersionInfo, error)
+    DeleteVersion(ctx context.Context, ref Ref, version string) error
+}
+
 // PERAN MODULE ADAPTOR — satu-satunya pihak eksternal yang melihat
 // plaintext, di dalam scope eksekusi hub. BE hanya menerima hasil jadi.
 type OpAdaptor interface {
@@ -186,13 +201,14 @@ yang diimplementasikan, bukan tipe yang kita buat:
 
 | Peran | Capability penentu | Contoh implementasi (dibuat pihak ketiga) |
 |---|---|---|
-| Backend secret (vault) | wajib `Name` + `Get`; opsional `Watcher`, `Versioner`, `Writer`, `Rotator` | GSM, HashiCorp Vault, custom vault-manager |
+| Backend secret (vault) | wajib `Name` + `Get`; opsional `Watcher`, `Versioner`, `Writer`, `Rotator`, `Pruner` | GSM, HashiCorp Vault, custom vault-manager |
 | Crypto (module) | `CryptoAdaptor`: `WrapDEK` / `UnwrapDEK` / `KDF` | Argon2id, KMS-provider, RSA-wrap |
 
 Repo ini hanya menyertakan: fake adaptor untuk test, conformance test kit,
 dan panduan implementasi. Sisi *inward* (BE → hub) **bukan adaptor**: BE
-mengimport module dan memakai API langsung (`Get`/`Refresh`/`Rotate`/
-`Subscribe`/`Claim`) — mereka konsumen, bukan plug-in.
+mengimport module dan memakai API langsung (`Execute`, operasi kripto
+generik, `Refresh`, `Rotate`, `Prune`, `Envelope`, `Subscribe`, `Claim`) —
+mereka konsumen, bukan plug-in.
 
 **Semantik payload:** yang lewat di `Get`/`Put` adalah payload opaque
 (ciphertext envelope) — bukan plaintext. Hub-lah yang men-Seal sebelum `Put`
@@ -214,8 +230,10 @@ yang harus eksplisit di config (lihat §7).
 5. **Wipe** — `Destroy()` mengosongkan halaman (pola anti-optimisasi
    compiler) lalu `munmap`; `runtime.SetFinalizer` sebagai jaring pengaman,
    bukan pengganti wipe eksplisit.
-6. **BE tidak pernah menerima plaintext atau kunci** — tidak ada `Get`/
-   `Reveal` publik dan `*Secret` tidak diekspor; konsumensi hanya dua jalur:
+6. **BE tidak pernah menerima plaintext atau kunci** — tidak ada `Hub.Get`
+   atau akses plaintext publik; `*Secret` tidak diekspor dan `Buffer.Reveal`
+   hanya scoped untuk kode `OpAdaptor`/`Writer`. Konsumsi BE di luar
+   break-glass eksplisit hanya dua jalur:
    operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`)
    dan `hub.Execute` (`OpAdaptor` di dalam enclave scope) — buffer locked,
    tanpa salinan heap, wipe otomatis setelah selesai (juga saat panic).
@@ -225,8 +243,10 @@ yang harus eksplisit di config (lihat §7).
    memindahkan ciphertext. Sesudah `Get`, Hub men-Open di enclave dan
    plaintext hanya materialized di locked buffer. Backend tidak pernah tahu
    prosesnya — cukup "dapat data jadi".
-8. **Format envelope + AAD** — `spa1:keyid:dekwrap:nonce:ciphertext:tag`
-   (versi format), AAD di-bind ke `key` (bukan adaptor) sehingga transplant
+8. **Format envelope + AAD** — `spa1|1|keyid|dekwrap|nonce|ciphertext|tag`
+   (pemisah `|`; magic/versi literal, `keyid` teks biasa, field biner
+   base64url; versi format), AAD di-bind ke `key` (bukan adaptor) sehingga
+   transplant
    lintas key ditolak; lintas backend untuk key yang sama sah — itu dasar
    relay passthrough zero-plaintext. `keyid` mengaktifkan rotasi kunci
    envelope (`rewrap`) tanpa menyentuh backend. Sumber kunci sepenuhnya
@@ -261,13 +281,15 @@ yang harus eksplisit di config (lihat §7).
 
 ## 9. Acceptance Criteria
 
-1. Register 3 adaptor + `SetDefault` → `Get` dengan `Ref.Adaptor == ""` memakai
-   default; nama duplikat ditolak.
+1. Register 3 adaptor + `SetDefault` → operasi dengan `Ref.Adaptor == ""`
+   memakai default; nama duplikat ditolak.
 2. `secret-adaptor rotate --ref db/password` dijalankan cron: exit 0, versi
-   baru terlihat di backend, fan-out terjadi ke semua adaptor ber-`Writer`
-   (terbukti dengan fake adaptor di test).
+   baru terlihat di backend, fan-out terjadi ke target `Writer` yang
+   ditunjuk/daftar eksplisit (terbukti dengan fake adaptor di test).
 3. Perubahan versi di backend memicu subscriber terpanggil dengan Event
-   (metadata ref+versi, tanpa nilai); buffer lama di-wipe (terverifikasi).
+   (metadata ref+versi, tanpa nilai); cache ciphertext diperbarui tanpa
+   membuka plaintext; buffer plaintext di `Execute` di-wipe (termasuk saat
+   panic).
 4. `go list -deps` pada core menunjukkan **nol** SDK backend; menambah adaptor
    baru tidak mengubah satu baris pun di core.
 5. Adaptor read-only baru = implement `Name` + `Get` saja, dan compiles tanpa
@@ -313,7 +335,12 @@ Target pengukuran — divalidasi benchmark di M5, **bukan jaminan**:
 | Startup | hub siap < 300 ms (tanpa network call) | benchmark |
 | Ukuran binary CLI | < 15 MB static | build check |
 
-## 11. Pertanyaan Terbuka
+Catatan: target timing (latency, throughput, startup) diukur pada build
+non-race (`go test ./...`). Pada `go test -race ./...`, test timing NFR
+di-skip karena instrumentasi race mengubah overhead; test korektness tetap
+berjalan penuh.
+
+## 11. Pertanyaan Terbuka (semua sudah dijawab)
 
 - Format config: JSON (stdlib) disepakati v1 — apakah perlu dukungan YAML nanti?
 - Apakah `rotate` perlu konsep "grace period" (versi lama masih valid N menit

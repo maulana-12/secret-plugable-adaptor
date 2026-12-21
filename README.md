@@ -11,8 +11,9 @@ wilayah memori yang diisolasi.
 
 > Status saat ini: **v1 terimplementasi** — core, locked-RAM enclave, CLI kit,
 > dan suite milestone M1–M6 sudah ada; `go test -race ./...` hijau dan CI
-> meng-enforce aturan bebas-SDK pada setiap push. Adaptor produksi (GSM,
-> Vault, custom) tetap dibuat pihak ketiga di module mereka. PRD, plan,
+> meng-enforce aturan bebas-SDK pada setiap push. Target timing NFR diukur
+> pada build non-race (test timing di-skip di bawah `-race`). Adaptor produksi
+> (GSM, Vault, custom) tetap dibuat pihak ketiga di module mereka. PRD, plan,
 > keputusan, dan roadmap ada di `.knowledges/`. Lihat [Roadmap](#status--roadmap).
 
 > **Membuat adaptor?** Panduan langkah-demi-langkah ada di
@@ -47,16 +48,17 @@ Kemampuan lain bersifat opsional dan dideteksi otomatis (capability interface):
   Manager yang rotate mandiri tanpa notify? Adaptor tetap valid tanpa ini.
 - `Versioner` — fallback polling versi.
 - `Writer` — target rotasi push dari cron.
+- `Rotator` — trigger rotasi vault-managed (backend menghasilkan versi baru).
 - `Pruner` — primitif list/delete versi backend (`VersionInfo`: id + waktu
   dibuat) + deklarasi `RetentionPolicy()` milik module adaptor. Tiap module
-  mengatur sendiri kebijakan bertahannya (`KeepVersions` jumlah, `MaxAge` umur);
-  Hub yang mengevaluasi dan mengeksekusi penghapusan lewat primitif tersebut —
+  mengatur sendiri kebijakan retensinya (`KeepVersions` jumlah, `MaxAge` umur);
+  Hub mengevaluasi dan mengeksekusi penghapusan lewat primitif tersebut —
   setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)`, atau
-  `hub.Prune(ctx, ref)` manual/cron (CLI: `secret-adaptor prune`). Versi
-  terbaru (latest) selalu dilindungi dari penghapusan karena umur. Backend
-  tetap bodoh. Versi yang tidak
-  melaporkan waktu dibuat tidak pernah dihapus karena umur (fail-safe). Tanpa
-  `Pruner`, backend tidak pernah dihapus.
+  `hub.Prune(ctx, ref, targets...)` manual/cron (CLI: `secret-adaptor prune`).
+  Versi terbaru (latest) selalu dilindungi dari penghapusan karena umur; versi
+  tanpa `CreatedAt` tidak pernah dihapus karena umur (fail-safe); urutan
+  timestamp yang melanggar kontrak fail-closed (`ErrInvalidVersionOrder`).
+  Tanpa `Pruner`, backend tidak pernah dihapus.
 
 Core 100% stdlib Go. SDK backend hanya hidup di package adaptor
 masing-masing, dan CI meng-*enforce* itu.
@@ -77,11 +79,11 @@ mac, _ := hub.HMAC(ctx, ref, data) // BE terima hasil jadi; kunci tetap di encla
 | Fitur | Bentuknya |
 |---|---|
 | Banyak adaptor + default | `hub.Register(a)`, `hub.SetDefault("gsm")`; `Ref{Adaptor: ""}` jatuh ke default |
-| Rotasi trigger manual | API modul `hub.Rotate(ctx, ref, gen)` — jalur utama; CLI opsional `secret-adaptor rotate` (wrapper tipis) untuk cron eksternal; exit-code friendly, fan-out ke replica |
+| Rotasi trigger manual | API modul `hub.Rotate(ctx, ref, gen, targets...)` — jalur utama; `targets` kosong memakai `ref.Adaptor`/default, daftar eksplisit untuk fan-out; CLI opsional `secret-adaptor rotate` (wrapper tipis) untuk cron eksternal; exit-code friendly |
 | Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima Event (metadata); ambil hasil terbaru via `Execute` |
-| Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
+| Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded; default 1024 entri / TTL 5 menit) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
 | Relay passthrough | `hub.Relay(from, to)` memindahkan ciphertext antar adaptor tanpa dekripsi — sync antar-vault, migrasi, backup: zero-plaintext |
-| Retensi versi per ref | Tiap module adaptor mendeklarasikan `RetentionPolicy{KeepVersions, MaxAge}` via `Pruner`; Hub mengevaluasi dan menghapus versi di luar keep-N atau yang kedaluwarsa TTL setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)` (ref yang pernah dilihat Hub), atau `hub.Prune(ctx, ref)` / CLI `prune` manual/cron. Versi terbaru selalu dilindungi dari TTL. Tanpa policy aktif, tidak ada penghapusan |
+| Retensi versi per ref | Tiap module adaptor mendeklarasikan `RetentionPolicy{KeepVersions, MaxAge}` via `Pruner`; Hub mengevaluasi dan menghapus versi di luar keep-N atau yang kedaluwarsa TTL setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)` (ref yang pernah dilihat Hub), atau `hub.Prune(ctx, ref, targets...)` / CLI `prune` manual/cron. Versi terbaru selalu dilindungi dari TTL; umur tak diketahui dan urutan tidak valid fail-safe. Tanpa policy aktif, tidak ada penghapusan |
 | Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke key (transplant lintas key ditolak, relay lintas backend sah); kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
 | Kripto sebagai layanan | `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` bawaan hub (gaya KMS) — BE tukar data, kunci tidak pernah keluar; operasi berbentuk bisnis = `OpAdaptor` |
 | Kapasitas | budget RAM `≤ 75% × MemAvailable` (fail-closed), worker pool + queue dengan coalescing, Spot API (`Claim`/`TryClaim`) untuk BE yang menunggu atau fail-fast |
@@ -114,19 +116,48 @@ Dua mode rotasi (vault pihak ketiga adalah sumber kebenaran):
   (wrapper tipis untuk cron eksternal) → generate → seal → `Put` ciphertext
   → cache diperbarui → subscriber.
 
-## Layout yang direncanakan
+## CLI opsional (`secret-adaptor`)
+
+`cmd/secret-adaptor` adalah main contoh perakitan kit `cli` (stdlib `flag` +
+JSON, tanpa SDK backend); integrator mendaftarkan adaptor mereka di
+`registerAdaptors()`. Semua command menerima `--config <path>`; flag global
+`--key-id`/`--key-file` (dan `--rewrap-key-file` untuk rewrap) diletakkan
+sebelum nama command. Exit code: `0` sukses, `1` error operasional, `2`
+usage. Log hanya metadata (ref, versi, status) — tanpa nilai secret.
+
+| Command | Fungsi |
+|---|---|
+| `rotate --ref ... [--target a,b]` | generate → seal → push ke `Writer` target (default/`ref.Adaptor` atau daftar eksplisit) |
+| `refresh --ref ...` | paksa re-pull ciphertext dan update cache |
+| `get --ref ... [--base64] [--out file] [--allow-plaintext]` | ambil blob opaque; plaintext hanya untuk ref break-glass + flag eksplisit |
+| `relay --from ... --to ...` | pindahkan ciphertext antar adaptor tanpa dekripsi |
+| `rewrap --ref ... [--key-id ...] [--immediate]` | rotasi kunci envelope tanpa mengubah nilai backend |
+| `prune --ref ... [--target a,b]` | enforce `RetentionPolicy` target (`hub.Prune`) |
+| `watch --ref ... --exec ... [--arg ...] [--poll-interval ...] [--exec-timeout ...] [--no-initial]` | daemon event rotasi; kirim plaintext ke stdin child |
+| `doctor [--json] [--probe-ref ...]` | cek mlock/ulimit, budget RAM, keyfile, dan registrasi tanpa membaca nilai |
+
+Detail flag tiap command ada di `--help` masing-masing; contoh systemd ada di
+[examples/cron-rotate](examples/cron-rotate/README.md).
+
+## Struktur repository
 
 ```
-secret/                   core: Hub, registry, kontrak adaptor, KeyProvider
-internal/locked/          locked buffer + enclave enc/dec (x/sys/unix)
-internal/envelope/        format ciphertext spa1 + rewrap (monopoli core)
-cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
-                          get | relay | rewrap | watch | prune | doctor
-adaptortest/              fake adaptor + conformance kit (bukan backend
-                          produksi — adaptor dibuat pihak ketiga)
+secret/                   core: Hub, registry, kontrak adaptor, KeyProvider,
+                          cache ciphertext, rotasi/relay/rewrap, prune, spot
+internal/locked/          locked buffer + enclave enc/dec (stdlib syscall per-OS,
+                          tanpa dependency eksternal)
+internal/envelope/        format ciphertext spa1 (pemisah "|") + rewrap
+internal/capacity/        budget RAM dinamis (≤ 75% MemAvailable) + admission
+adaptortest/              fake adaptor + fake op + conformance kit (bukan
+                          backend produksi)
+cli/                      kit CLI opsional (subcommand, config JSON, doctor)
+cmd/secret-adaptor/       main contoh perakitan CLI: rotate | refresh | get |
+                          relay | rewrap | watch | prune | doctor
 docs/                     panduan custom vault adaptor & module adapter
-cli/ + cmd/               kit CLI opsional + main contoh perakitan
-examples/                 basic, cron-rotate
+examples/                 basic, cron-rotate, adaptor-trial (module pihak ketiga
+                          di luar tree utama)
+.knowledges/              PRD, detail plan, roadmap, decision history, glossary
+.github/workflows/        CI (build/vet/test/race/adaptor trial/size) + fuzz
 ```
 
 ## Status & roadmap
@@ -137,6 +168,10 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
 - `features/secret-plugable-adaptor/detail-plan.md` — API publik, implementasi locked buffer, trade-off
 - `features/secret-plugable-adaptor/crypto-and-capacity.md` — envelope, rotasi kunci, transition period, queue/spot, budget RAM
 - `features/secret-plugable-adaptor/benchmark-results.md` — hasil pengukuran & validasi target NFR (PRD §10)
+- `features/secret-plugable-adaptor/security-review.md` — review keamanan internal (termasuk retensi versi)
+- `features/secret-plugable-adaptor/remediation-plan.md` — tindak lanjut pasca-audit (status selesai)
+- `docs/glossary.md` — definisi istilah
+- `decisions/2026-12.md` — decision history append-only (DEC-*)
 - `roadmap/README.md` — milestone M1–M6 dengan exit criteria:
 
 1. **M1** Core & isolasi memori

@@ -12,10 +12,10 @@ dod_items: ["Unit and security tests pass (go test ./...)","Race detector clean 
 vision: "Single pluggable Go module (library + optional CLI kit) between Go applications and third-party secret managers (GSM, HashiCorp Vault, custom vault-manager) with locked RAM isolation (mmap+mlock), ciphertext-only envelope (spa1), BE zero-plaintext consumption (KMS-style Encrypt/Decrypt/Sign/HMAC/Verify and Execute via OpAdaptor), and zero-plaintext relay passthrough."
 v1_target: "Complete Milestones M1-M6: core and locked enclave, push rotation + optional CLI kit, Watcher/Versioner + subscribers, adaptortest.Conformance + adaptor guides, hardening + NFR benchmarks, and dynamic 75% MemAvailable RAM budget + Spot API + CryptoAdaptor."
 future_potential: ""
-hard_constraints: ["Core 100% Go stdlib (zero third-party backend SDKs)","Fail-closed when mlock fails (never fall back silently to heap)","Hub never reads os.Getenv (keys owned by integrator via KeyProvider)","BE never receives raw plaintext or keys (no public Get/Reveal)","Repo ships no production adaptors (contracts, fake adaptor, and conformance kit only)"]
+hard_constraints: ["Core 100% Go stdlib (zero third-party backend SDKs)","Fail-closed when mlock fails (never fall back silently to heap)","Hub never reads os.Getenv (keys owned by integrator via KeyProvider)","BE never receives raw plaintext or keys (no public Hub.Get/*Secret.Reveal; Buffer.Reveal is scoped to OpAdaptor/Writer)","Repo ships no production adaptors (contracts, fake adaptor, and conformance kit only)"]
 non_goals: ["Not a KMS/HSM replacement and does not store secrets itself","Not an IAM or granular authorization policy engine","No web UI or console","No cross-process shared memory in v1","No production third-party backend adaptors bundled in repo","No absolute guarantee against Go runtime stack growth or register spills"]
 project_constraints: ["Follow AGENTS.md knl-view protocol: sources trace before edits and sources sync after edits","Record architectural decisions in .knowledges/decisions/"]
-updated_at: 1797405710164
+updated_at: 1797822159537
 ---
 
 # Project Profile & Constitution
@@ -38,7 +38,7 @@ Single pluggable Go module (library + optional CLI kit) between Go applications 
 - **Hard Constraint:** Core 100% Go stdlib (zero third-party backend SDKs)
 - **Hard Constraint:** Fail-closed when mlock fails (never fall back silently to heap)
 - **Hard Constraint:** Hub never reads os.Getenv (keys owned by integrator via KeyProvider)
-- **Hard Constraint:** BE never receives raw plaintext or keys (no public Get/Reveal)
+- **Hard Constraint:** BE never receives raw plaintext or keys (no public `Hub.Get`/`*Secret.Reveal`; `Buffer.Reveal` is scoped to `OpAdaptor`/`Writer`)
 - **Hard Constraint:** Repo ships no production adaptors (contracts, fake adaptor, and conformance kit only)
 - **Non-Goal:** Not a KMS/HSM replacement and does not store secrets itself
 - **Non-Goal:** Not an IAM or granular authorization policy engine

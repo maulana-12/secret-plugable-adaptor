@@ -10,11 +10,13 @@ Milestone `secret-plugable-adaptor`. Detail teknis ada di
   capability detection, resolusi default adaptor, `KeyProvider`.
 - `internal/locked/`: locked buffer (mmap+mlock+guard+canary+MADV_DONTDUMP),
   `Wipe` anti-optimisasi, fail-closed saat `mlock` gagal, `Enclave` enc/dec.
-- `internal/envelope/`: format `spa1` + AAD `Ref`; Hub men-Seal sebelum `Put`
-  dan men-Open sesudah `Get` — adaptor hanya melihat ciphertext.
+- `internal/envelope/`: format `spa1` + AAD `Ref.Key` (logical key
+  kanonik); Hub men-Seal sebelum `Put` dan men-Open sesudah `Get` — adaptor
+  hanya melihat ciphertext.
 - `Execute` + `OpAdaptor`: plaintext tidak pernah keluar dari enclave;
-  `Reveal` internal-only (menjalankan op); BE hanya menerima hasil — tanpa
-  `Get` publik.
+  `Buffer.Reveal` scoped publik hanya untuk kode op/`Writer` (`*Secret`
+  tetap internal, tanpa `Hub.Get` publik); BE hanya menerima hasil — tanpa
+  akses plaintext publik.
 
 **Exit criteria**: contoh `examples/basic` jalan dengan fake adaptor; test wipe
 & fail-closed lulus; fake adaptor membuktikan payload yang lewat adalah
@@ -25,7 +27,9 @@ ciphertext; core bebas SDK backend (test dependency rule).
 - Capability `Writer`/`Rotator`, `Generator` (crypto/rand).
 - Operasi kripto generik bawaan: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`
   (KMS-style — BE tukar data, kunci tidak keluar dari enclave).
-- API modul `hub.Rotate(ctx, ref, gen)` sebagai jalur utama trigger manual;
+- API modul `hub.Rotate(ctx, ref, gen, targets...)` sebagai jalur utama
+  trigger manual (`targets` kosong = `ref.Adaptor`/default; daftar eksplisit
+  untuk fan-out);
   CLI opsional = kit (`cli` package + main contoh) yang dirakit BE dengan
   adaptor pilihan mereka — wrapper tipis, tanpa logika sendiri; rotate
   memperbarui cache + notify subscriber.
@@ -33,13 +37,15 @@ ciphertext; core bebas SDK backend (test dependency rule).
   reencrypt → retire), policy `transition: immediate|duration`
   (precedence ref > adaptor > global).
 - CLI `rotate` (fan-out target, exit-code cron-friendly), `refresh`,
+  `get` (blob opaque; plaintext hanya break-glass + flag eksplisit),
   `relay` (zero-plaintext: pindah ciphertext antar adaptor untuk
   sync/migrasi/backup), `rewrap` (rotasi kunci envelope tanpa sentuh
   backend), `prune` (enforce retensi versi via `hub.Prune`), `doctor`;
-  config JSON; logging tanpa nilai secret.
+  `watch` (daemon event rotasi); config JSON; logging tanpa nilai secret.
 - Retensi versi per module adaptor: capability `Pruner` +
   `RetentionPolicy{KeepVersions, MaxAge}`; `hub.Prune`/ticker
-  `WithPruneInterval(d)`; versi latest selalu dilindungi dari TTL.
+  `WithPruneInterval(d)`; versi latest selalu dilindungi dari TTL; umur
+  tidak diketahui aman dan urutan `CreatedAt` mundur fail-closed.
 
 **Exit criteria**: cron rotate end-to-end dengan fake adaptor; gagal
 per-target → exit 1; `doctor` mendeteksi ulimit `mlock`; `prune` CLI
@@ -51,9 +57,12 @@ menghapus versi stale sesuai policy tanpa menyentuh versi latest.
   goroutine per ref, subscriber sync dengan timeout & recover.
 - Invalidasi cache event-driven: notify → re-fetch → replace entry →
   fan-out subscriber.
+- CLI `watch --exec <child>` (daemon long-running; mengirim plaintext via
+  stdin child, bukan argv/env).
 
 **Exit criteria**: perubahan versi backend → subscriber terpanggil dengan
-Event metadata (tanpa nilai); buffer lama ter-wipe; `go test -race` bersih.
+Event metadata (tanpa nilai); cache ciphertext diperbarui tanpa membuka
+enclave; plaintext buffer life-cycle ter-wipe; `go test -race` bersih.
 
 ## M4 — Kontrak Adaptor & Ekosistem
 

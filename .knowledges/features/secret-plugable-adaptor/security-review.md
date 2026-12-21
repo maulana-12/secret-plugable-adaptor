@@ -20,7 +20,7 @@ retensi versi (2026-12-21) ditambahkan di §Review Retensi Versi di bawah.
 |---|---|---|---|
 | 1 | Register multi-adaptor + default; duplikat ditolak | `TestRegistryDefaultResolution`, `TestRegistryRegisterDuplicate` | ✅ |
 | 2 | CLI rotate cron-friendly, fan-out Writer | `TestCLIRotateFanOutAndValueFreeLogs`; exit-code `ExitOK/ExitError/ExitUsage` | ✅ |
-| 3 | Subscriber Event metadata-only; buffer lama wiped | `TestNotifyDoorDedupesAndFansOut`, `TestSecretValue_LifecycleRevealAndPanicSafeDestroy` | ✅ |
+| 3 | Subscriber Event metadata-only; cache ciphertext diperbarui tanpa plaintext; plaintext buffer di `Execute` ter-wipe (termasuk panic) | `TestNotifyDoorDedupesAndFansOut`, `TestHubOpPanicRecoveredAndWiped` | ✅ |
 | 4 | `go list -deps` core = nol SDK backend | `TestCoreHasNoThirdPartyDeps` + guard CI | ✅ |
 | 5 | Adaptor read-only = 2 method saja | `adaptortest.NewReadOnlyAdaptor` + `adaptortest.Conformance`; uji-coba pihak ketiga `examples/adaptor-trial` | ✅ |
 | 6 | mlock gagal = fail-closed; Destroy tak terbaca; tanpa publik string | `internal/locked` buffer/wipe tests; `Buffer` tanpa String/Bytes/Marshal; `TestNoPublicPlaintextAccessors` | ✅ |
