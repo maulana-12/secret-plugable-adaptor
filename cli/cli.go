@@ -1,7 +1,7 @@
 // Package cli provides an optional, thin command-line wrapper kit over the
 // secret module. It contains zero backend SDKs, never reads environment
-// variables, and delegates all rotation, refresh, relay, and rewrap operations
-// directly to secret.Hub with value-free operational logging.
+// variables, and delegates all rotation, refresh, relay, rewrap, and prune
+// operations directly to secret.Hub with value-free operational logging.
 package cli
 
 import (
@@ -122,6 +122,7 @@ func allSubcommandNames(opts Options) []string {
 		"relay":   {},
 		"rewrap":  {},
 		"doctor":  {},
+		"prune":   {},
 	}
 	builtinMu.RLock()
 	for k := range builtinHandlers {
@@ -187,6 +188,8 @@ func Run(ctx context.Context, args []string, opts Options) int {
 		return runRewrap(ctx, args[1:], opts, stdout, stderr, stdin)
 	case "doctor":
 		return runDoctor(ctx, args[1:], opts, stdout, stderr, stdin)
+	case "prune":
+		return runPrune(ctx, args[1:], opts, stdout, stderr, stdin)
 	default:
 		handler, ok := lookupSubcommand(subcmd, opts)
 		if !ok {

@@ -13,7 +13,8 @@ berjalan ciphertext murni tanpa membuka enclave. Kunci milik integrator via
 ## How to read
 
 - `roadmap/`: milestone dan arah pengembangan (M1–M6).
-- `features/secret-plugable-adaptor/`: PRD utama, detail plan, crypto & capacity.
+- `features/secret-plugable-adaptor/`: PRD utama, detail plan, crypto & capacity,
+  remediation plan (tindak lanjut pasca-audit).
 - `docs/`: panduan — how-to-make-vault-adapter, how-to-make-module-adapter, glossary.
 - `decisions/`: decision history append-only (DEC-*).
 

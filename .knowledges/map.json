@@ -37,6 +37,10 @@
         "prd.md": {
           "order": 1,
           "title": "PRD"
+        },
+        "remediation-plan.md": {
+          "order": 4,
+          "title": "Remediation Plan"
         }
       },
       "order": 2,

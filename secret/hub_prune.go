@@ -49,11 +49,13 @@ func (h *Hub) resolvePruneTargets(ref Ref, targets []string) ([]pruneTarget, err
 // pruneVersions deletes backend versions of targetRef according to the
 // Hub's retention policy, reporting the deleted version identifiers in
 // deletion order. The version list contract is oldest first, so the count
-// window is the tail. A version is retired when it falls outside the newest
-// KeepVersions window OR when its backend-reported age exceeds MaxAge;
-// versions with unknown age are never retired for age reasons. Individual
-// deletion failures are joined and reported after the remaining stale
-// versions have still been attempted.
+// window is the tail. The newest version (the live value) is never retired
+// for age reasons: even when MaxAge has elapsed for every version, the
+// latest stays readable. A version is retired when it falls outside the
+// newest KeepVersions window OR when its backend-reported age exceeds
+// MaxAge; versions with unknown age are never retired for age reasons.
+// Individual deletion failures are joined and reported after the remaining
+// stale versions have still been attempted.
 func (h *Hub) pruneVersions(ctx context.Context, targetRef Ref, pruner Pruner, policy RetentionPolicy) ([]string, error) {
 	if !policy.active() {
 		return nil, nil
@@ -67,8 +69,14 @@ func (h *Hub) pruneVersions(ctx context.Context, targetRef Ref, pruner Pruner, p
 	}
 	keep := policy.KeepVersions
 	now := time.Now()
+	latest := len(infos) - 1
 	var stale []VersionInfo
 	for i, info := range infos {
+		if i == latest {
+			// Never retire the newest version: a key that has not rotated
+			// within MaxAge must still have a readable latest value.
+			continue
+		}
 		beyondCount := keep > 0 && i < len(infos)-keep
 		expired := policy.MaxAge > 0 && !info.CreatedAt.IsZero() && now.Sub(info.CreatedAt) > policy.MaxAge
 		if beyondCount || expired {

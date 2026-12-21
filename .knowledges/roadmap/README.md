@@ -35,10 +35,15 @@ ciphertext; core bebas SDK backend (test dependency rule).
 - CLI `rotate` (fan-out target, exit-code cron-friendly), `refresh`,
   `relay` (zero-plaintext: pindah ciphertext antar adaptor untuk
   sync/migrasi/backup), `rewrap` (rotasi kunci envelope tanpa sentuh
-  backend), `doctor`; config JSON; logging tanpa nilai secret.
+  backend), `prune` (enforce retensi versi via `hub.Prune`), `doctor`;
+  config JSON; logging tanpa nilai secret.
+- Retensi versi per module adaptor: capability `Pruner` +
+  `RetentionPolicy{KeepVersions, MaxAge}`; `hub.Prune`/ticker
+  `WithPruneInterval(d)`; versi latest selalu dilindungi dari TTL.
 
 **Exit criteria**: cron rotate end-to-end dengan fake adaptor; gagal
-per-target → exit 1; `doctor` mendeteksi ulimit `mlock`.
+per-target → exit 1; `doctor` mendeteksi ulimit `mlock`; `prune` CLI
+menghapus versi stale sesuai policy tanpa menyentuh versi latest.
 
 ## M3 — Watch & Subscriber
 

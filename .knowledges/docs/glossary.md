@@ -15,7 +15,8 @@ detail-plan; decision history untuk keputusan di baliknya.
 | **`Execute`** | Jalur konsumensi operasi bisnis: `hub.Execute(ctx, ref, op, in)` — open → `OpAdaptor.Run` di enclave → wipe → hasil jadi ke BE. |
 | **Operasi kripto generik** | Bawaan hub, gaya KMS: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`. BE tukar data; kunci tidak pernah keluar. |
 | **Relay** | `hub.Relay(from, to)` — pindahkan ciphertext antar adaptor tanpa dekripsi (sync antar-vault, migrasi, backup). Zero-plaintext. |
-| **Cache isolat** | Cache ciphertext + metadata di heap (TTL+LRU, bounded). Plaintext tidak pernah di-cache. |
+| **Cache isolat** | Cache ciphertext + metadata di heap (TTL+LRU, bounded). Plaintext tidak pernah di-cache. Default TTL global 5m; integrasi notify menginvalidasi event-driven sehingga TTL jadi jaring pengaman. |
+| **`Pruner` / `RetentionPolicy`** | Capability opsional module adaptor untuk retensi versi: `KeepVersions` (jendela jumlah) dan `MaxAge` (TTL umur), OR; dideklarasikan adaptor, dieksekusi Hub via `Prune`/ticker `WithPruneInterval`/CLI `prune`. Versi latest selalu dilindungi dari TTL; umur tak diketahui tidak dihapus. |
 | **Spot** | Klaim kapasitas (RAM slot + antrian worker) sebelum kerja crypto: `Claim` (blocking) / `TryClaim` (fail-fast) / `Release`. |
 | **Keyring / rewrap** | Kumpulan kunci envelope: satu `primary` (seal) + `retired[]` (open). Rewrap = rotasi kunci 3 fase (dual-read → reencrypt → retire). |
 | **Transition period** | Window dual-read saat rotasi kunci. Policy per kelas: `immediate` (hard cut) atau `duration T`; precedence ref > adaptor > global. |

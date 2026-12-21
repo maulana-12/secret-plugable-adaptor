@@ -52,7 +52,9 @@ Kemampuan lain bersifat opsional dan dideteksi otomatis (capability interface):
   mengatur sendiri kebijakan bertahannya (`KeepVersions` jumlah, `MaxAge` umur);
   Hub yang mengevaluasi dan mengeksekusi penghapusan lewat primitif tersebut —
   setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)`, atau
-  `hub.Prune(ctx, ref)` manual/cron. Backend tetap bodoh. Versi yang tidak
+  `hub.Prune(ctx, ref)` manual/cron (CLI: `secret-adaptor prune`). Versi
+  terbaru (latest) selalu dilindungi dari penghapusan karena umur. Backend
+  tetap bodoh. Versi yang tidak
   melaporkan waktu dibuat tidak pernah dihapus karena umur (fail-safe). Tanpa
   `Pruner`, backend tidak pernah dihapus.
 
@@ -79,7 +81,7 @@ mac, _ := hub.HMAC(ctx, ref, data) // BE terima hasil jadi; kunci tetap di encla
 | Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima Event (metadata); ambil hasil terbaru via `Execute` |
 | Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
 | Relay passthrough | `hub.Relay(from, to)` memindahkan ciphertext antar adaptor tanpa dekripsi — sync antar-vault, migrasi, backup: zero-plaintext |
-| Retensi versi per ref | Tiap module adaptor mendeklarasikan `RetentionPolicy{KeepVersions, MaxAge}` via `Pruner`; Hub mengevaluasi dan menghapus versi di luar keep-N atau yang kedaluwarsa TTL setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)` (ref yang pernah dilihat Hub), atau `hub.Prune(ctx, ref)` manual/cron. Tanpa policy aktif, tidak ada penghapusan |
+| Retensi versi per ref | Tiap module adaptor mendeklarasikan `RetentionPolicy{KeepVersions, MaxAge}` via `Pruner`; Hub mengevaluasi dan menghapus versi di luar keep-N atau yang kedaluwarsa TTL setelah Rotate/Relay sukses, lewat ticker `WithPruneInterval(d)` (ref yang pernah dilihat Hub), atau `hub.Prune(ctx, ref)` / CLI `prune` manual/cron. Versi terbaru selalu dilindungi dari TTL. Tanpa policy aktif, tidak ada penghapusan |
 | Envelope crypto | enc/dec adalah **monopoli Hub** — adaptor hanya kurir ciphertext; AAD di-bind ke key (transplant lintas key ditolak, relay lintas backend sah); kunci milik integrator via `KeyProvider` (hub tidak pernah membaca env) |
 | Kripto sebagai layanan | `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` bawaan hub (gaya KMS) — BE tukar data, kunci tidak pernah keluar; operasi berbentuk bisnis = `OpAdaptor` |
 | Kapasitas | budget RAM `≤ 75% × MemAvailable` (fail-closed), worker pool + queue dengan coalescing, Spot API (`Claim`/`TryClaim`) untuk BE yang menunggu atau fail-fast |
@@ -119,7 +121,7 @@ secret/                   core: Hub, registry, kontrak adaptor, KeyProvider
 internal/locked/          locked buffer + enclave enc/dec (x/sys/unix)
 internal/envelope/        format ciphertext spa1 + rewrap (monopoli core)
 cmd/secret-adaptor/       CLI opsional (wrapper tipis): rotate | refresh |
-                          get | relay | rewrap | watch | doctor
+                          get | relay | rewrap | watch | prune | doctor
 adaptortest/              fake adaptor + conformance kit (bukan backend
                           produksi — adaptor dibuat pihak ketiga)
 docs/                     panduan custom vault adaptor & module adapter

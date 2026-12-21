@@ -15,15 +15,18 @@ const DefaultSubscriberTimeout = 2 * time.Second
 // owns evaluation and deletion via Pruner.ListVersions/DeleteVersion. At
 // least one constraint must be active for deletion to happen; both together
 // compose with OR semantics: a version is retired when it falls outside the
-// newest KeepVersions window OR when it is older than MaxAge. MaxAge requires
-// the backend to report CreatedAt; versions with unknown age are never
-// deleted for age reasons (fail-safe). A zero policy disables pruning.
+// newest KeepVersions window OR when it is older than MaxAge. The newest
+// (latest) version is always protected: it is never retired for age reasons,
+// even when the whole key is older than MaxAge. MaxAge requires the backend
+// to report CreatedAt; versions with unknown age are never deleted for age
+// reasons (fail-safe). A zero policy disables pruning.
 type RetentionPolicy struct {
-	// KeepVersions is the count window: the newest N versions always
-	// survive a prune unless MaxAge expires them.
+	// KeepVersions is the count window: the newest N versions survive a
+	// prune (the newest version is always protected regardless).
 	KeepVersions int
 	// MaxAge is the version TTL: versions older than this are retired
-	// even when they sit inside the KeepVersions window.
+	// even when they sit inside the KeepVersions window, except the newest
+	// (latest) version, which is never retired for age reasons.
 	MaxAge time.Duration
 }
 

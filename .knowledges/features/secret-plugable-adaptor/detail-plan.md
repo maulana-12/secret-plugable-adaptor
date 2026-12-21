@@ -22,7 +22,7 @@ RAM) ada di `crypto-and-capacity.md`.
 │                            duplikat) — binary final dirakit BE dengan
 │                            adaptor pilihan mereka.
 ├── cmd/secret-adaptor/      Main contoh perakitan CLI: rotate | refresh |
-│                            watch | rewrap | doctor. stdlib flag + json.
+│                            watch | rewrap | prune | doctor. stdlib flag + json.
 └── examples/
     ├── basic/               New → Register/RegisterOp → SetDefault → Execute.
     └── cron-rotate/         Config + systemd timer + fan-out replica.
@@ -82,7 +82,18 @@ func (h *Hub) Notify(ctx context.Context, ref Ref, newVersion string) error
 func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator) error // ke semua adaptor ber-Writer
 func (h *Hub) Relay(ctx context.Context, from, to Ref) error
           // zero-plaintext: pindahkan ciphertext antar adaptor (sync/migrasi/backup) tanpa dekripsi
+func (h *Hub) Prune(ctx context.Context, ref Ref, targets ...string) ([]string, error)
+          // enforce RetentionPolicy yang dideklarasikan module adaptor target seketika
+          // (manual/cron; CLI `prune`); kembalikan id versi terhapus. Versi terbaru
+          // (latest) selalu dilindungi dari penghapusan karena umur.
 ```
+
+Retensi versi adalah capability opsional `Pruner`
+(`RetentionPolicy()` + `ListVersions` + `DeleteVersion`): policy dideklarasikan
+module adaptor, Hub yang mengevaluasi dan menghapus versi stale setelah
+`Rotate`/`Relay` sukses, lewat ticker `WithPruneInterval(d)` (ref yang pernah
+dilihat Hub), atau `Prune` manual/cron. Versi dengan `CreatedAt` zero tidak
+pernah dihapus karena umur; tanpa `Pruner`/policy aktif tidak ada penghapusan.
 
 Sumber kunci envelope pluggable — sepenuhnya milik integrator (BE mengatur
 env/file/KMS mereka sendiri); hub tidak pernah membaca env:
@@ -210,7 +221,7 @@ on-demand + TTL cache; adaptor tetap valid.
 
 - `Register`/`RegisterOp` menyimpan adaptor + hasil capability detection
   (type assertion ke `Watcher`, `Versioner`, `Writer`, `Rotator`,
-  `CryptoAdaptor`) sekali saja. **General adaptor, satu registry**: peran
+  `Pruner`, `CryptoAdaptor`) sekali saja. **General adaptor, satu registry**: peran
   ditentukan capability — peran vault minimal `Get`, peran crypto minimal
   `WrapDEK`/`UnwrapDEK`, peran module (operation) minimal `Run`. Semua
   implementasi dibuat pihak ketiga; repo hanya menyertakan fake adaptor +
@@ -231,7 +242,8 @@ on-demand + TTL cache; adaptor tetap valid.
   config eksplisit (break-glass/interop) — default-nya semua ref
   ter-envelop.
 - **Cache ciphertext (default on)**: entry = {ref, versi, ciphertext (heap),
-  keyid, fetchedAt}; TTL + LRU bounded dari config. Hit → `envelope.Open`
+  keyid, fetchedAt}; TTL + LRU bounded dari config (default 1024 entri, 5m;
+  tanpa tabel TTL otomatis per jenis vault — DEC-20261221-090857). Hit → `envelope.Open`
   tanpa memanggil vault; miss → vault `Get` → simpan ciphertext → Open.
   Invalidasi: event notify (replace entry + fan-out subscriber), `Refresh`
   (paksa fetch), `Rotate` (simpan envelope yang baru di-seal), rewrap

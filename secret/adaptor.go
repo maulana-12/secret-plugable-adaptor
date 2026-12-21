@@ -81,6 +81,7 @@ type Pruner interface {
 	// ListVersions reports the backend versions of ref, oldest first and
 	// newest last. An absent key returns an error and a nil slice. Each
 	// ID must match the one accepted by Ref.Version when pinning a read.
+	// The Hub never retires the newest (last) entry for age reasons.
 	ListVersions(ctx context.Context, ref Ref) ([]VersionInfo, error)
 	// DeleteVersion deletes one version of ref. Deleting an absent
 	// version must fail without side effects.

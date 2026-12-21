@@ -319,9 +319,12 @@ Target pengukuran — divalidasi benchmark di M5, **bukan jaminan**:
   yang menyetujui perubahannya?
 - Default perilaku BE saat kapasitas penuh: `Claim` (menunggu, bounded)
   atau `TryClaim` (fail-fast)? — lihat `crypto-and-capacity.md` §10.
-
-> **Status: resolved** (2026-12-17) — kelima pertanyaan di atas telah
-> dijawab dan dicatat di
-> `decisions/2026-12.md` → `DEC-20261217-090547`.
 - Default TTL cache per jenis vault: self-rotate + notify (cache sampai
   event datang) vs manual-trigger (TTL pendek) — berapa nilai defaultnya?
+
+> **Status: resolved** (2026-12-21) — keenam pertanyaan di atas telah
+> dijawab dan dicatat di `decisions/2026-12.md`:
+> lima pertanyaan pertama → `DEC-20261217-090547`; default TTL cache →
+> `DEC-20261221-090857` (default global 5 menit, tanpa tabel TTL otomatis
+> per jenis vault; notify = invalidasi event-driven, manual-trigger = TTL
+> pendek eksplisit dari integrator).

@@ -502,6 +502,57 @@ func TestPruneVersionTTLRetiresExpiredVersions(t *testing.T) {
 	}
 }
 
+func TestPruneNeverRetiresLatestVersionForAge(t *testing.T) {
+	master := newTestMaster(t)
+	hub, err := newTestHub(t, master)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	rv.setRetentionPolicy(RetentionPolicy{MaxAge: time.Hour})
+	if err := hub.Register(rv); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := hub.SetDefault("rv"); err != nil {
+		t.Fatalf("SetDefault: %v", err)
+	}
+
+	ref := Ref{Key: "db/password"}
+	now := time.Now().UTC()
+
+	// Sole version older than MaxAge: latest must survive (no rotation has
+	// happened, so it is the only readable value).
+	rv.seedAt(ref.Key, "v1", now.Add(-3*time.Hour), []byte("only"))
+	deleted, err := hub.Prune(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Prune (sole stale version): %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("deleted versions = %v, want none (latest is protected)", deleted)
+	}
+	if _, err := rv.Get(context.Background(), ref); err != nil {
+		t.Fatalf("latest sole version unreadable after TTL prune: %v", err)
+	}
+
+	// Multiple versions all older than MaxAge: stale older versions are
+	// retired, but the latest stays readable.
+	rv.seedAt(ref.Key, "v2", now.Add(-2*time.Hour), []byte("old"))
+	rv.seedAt(ref.Key, "v3", now.Add(-90*time.Minute), []byte("also-old"))
+	deleted, err = hub.Prune(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Prune (all old): %v", err)
+	}
+	wantDeleted := []string{"v1", "v2"}
+	if len(deleted) != len(wantDeleted) || deleted[0] != wantDeleted[0] || deleted[1] != wantDeleted[1] {
+		t.Fatalf("deleted versions = %v, want %v", deleted, wantDeleted)
+	}
+	if _, err := rv.Get(context.Background(), ref); err != nil {
+		t.Fatalf("latest version unreadable after TTL prune: %v", err)
+	}
+}
+
 func TestVersionTTLOverridesKeepWindowForExpiredVersions(t *testing.T) {
 	master := newTestMaster(t)
 	hub, err := newTestHub(t, master)
