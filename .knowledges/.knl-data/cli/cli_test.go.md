@@ -1,6 +1,6 @@
 # cli/cli_test.go
 
-- imports: 0 exact, 36 lazy (14 specifiers unresolved)
+- imports: 0 exact, 38 lazy (14 specifiers unresolved)
 - `cliTestVault` (type, line 22)
 - `newCLITestVault` (function, line 30) calls 0 linked, 1 skipped (external-callee 1)
 - `cliTestVault.Name` (method, line 37)

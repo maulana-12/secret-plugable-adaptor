@@ -1,6 +1,6 @@
 # cmd/secret-adaptor/main.go
 
-- imports: 0 exact, 47 lazy (6 specifiers unresolved)
+- imports: 0 exact, 49 lazy (6 specifiers unresolved)
 - `main` (function, line 25) calls 4 linked, 10 skipped (external-callee 8, local-receiver 2)
 - `disableCoreDumps` (function, line 53) calls 0 linked, 1 skipped (external-callee 1)
 - `registerAdaptors` (function, line 62)

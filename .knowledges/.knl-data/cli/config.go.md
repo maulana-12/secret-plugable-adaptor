@@ -1,6 +1,6 @@
 # cli/config.go
 
-- imports: 0 exact, 36 lazy (9 specifiers unresolved)
+- imports: 0 exact, 38 lazy (9 specifiers unresolved)
 - `Duration` (type, line 39)
 - `Duration.Std` (method, line 42) calls 1 linked, 0 skipped
 - `Duration.String` (method, line 45) calls 1 linked, 1 skipped (local-receiver 1)

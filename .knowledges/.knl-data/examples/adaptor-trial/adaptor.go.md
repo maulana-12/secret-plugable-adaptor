@@ -1,6 +1,6 @@
 # examples/adaptor-trial/adaptor.go
 
-- imports: 0 exact, 36 lazy (8 specifiers unresolved)
+- imports: 0 exact, 38 lazy (8 specifiers unresolved)
 - `Adaptor` (type, line 32)
 - `New` (function, line 46) calls 0 linked, 6 skipped (self-call 2, external-callee 4)
 - `Adaptor.Name` (method, line 65)

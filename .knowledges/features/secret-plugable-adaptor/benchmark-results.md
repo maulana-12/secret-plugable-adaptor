@@ -27,6 +27,10 @@ kode di atas target.
 - Benchmark standar: `go test -run '^$' -bench . -benchmem ./secret`
   (ns/op, B/op, allocs/op, p50/p99 via `ReportMetric`).
 - Cache-miss diukur dengan RTT backend tersimulasi 2 ms (fake RTT).
+- Pada build `-race`, test NFR berbasis timing (latency/throughput/startup)
+  di-skip karena instrumentasi race mengubah overhead secara signifikan;
+  target tetap divalidasi di langkah CI `go test ./...` (non-race).
+  `TestNFRAllocationsPerRun` tetap berjalan di kedua mode.
 
 ## Hasil vs target (semua PASS)
 

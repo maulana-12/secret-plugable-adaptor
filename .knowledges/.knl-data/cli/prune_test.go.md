@@ -1,6 +1,6 @@
 # cli/prune_test.go
 
-- imports: 0 exact, 36 lazy (6 specifiers unresolved)
+- imports: 0 exact, 38 lazy (6 specifiers unresolved)
 - `cliPrunerVault` (type, line 14)
 - `cliPrunerEntry` (type, line 22)
 - `newCLIPrunerVault` (function, line 28) calls 0 linked, 1 skipped (external-callee 1)

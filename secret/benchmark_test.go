@@ -26,6 +26,16 @@ const (
 	nfrExecuteCacheHitMaxAlloc = 64.0
 )
 
+// skipNFRTimingUnderRace skips timing-sensitive NFR assertions when the race
+// detector is active: race instrumentation multiplies latency/throughput
+// overhead, while PRD §10 targets are measured on normal builds.
+func skipNFRTimingUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("skipping timing NFR target under -race instrumentation (measured on non-race builds)")
+	}
+}
+
 // benchVault is an in-memory Adaptor with optional simulated backend RTT.
 type benchVault struct {
 	name  string
@@ -447,6 +457,7 @@ func TestNFRExecuteCacheHitLatency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping NFR latency test in -short mode")
 	}
+	skipNFRTimingUnderRace(t)
 
 	fx := newBenchFixture(t, 0)
 	defer fx.close()
@@ -493,6 +504,7 @@ func TestNFRExecuteCacheMissLatency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping NFR cache-miss latency test in -short mode")
 	}
+	skipNFRTimingUnderRace(t)
 
 	const simulatedRTT = 2 * time.Millisecond
 	fx := newBenchFixture(t, simulatedRTT, WithCache(0, 0))
@@ -528,6 +540,7 @@ func TestNFRGenericCryptoOpsLatency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping NFR generic crypto latency test in -short mode")
 	}
+	skipNFRTimingUnderRace(t)
 
 	fx := newBenchFixture(t, 0)
 	defer fx.close()
@@ -623,6 +636,7 @@ func TestNFRThroughput4Workers(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping NFR 4-worker throughput test in -short mode")
 	}
+	skipNFRTimingUnderRace(t)
 
 	fx := newBenchFixture(t, 0)
 	defer fx.close()
@@ -702,6 +716,7 @@ func TestNFRAllocationsPerRun(t *testing.T) {
 // TestNFRStartupLatency verifies PRD §10: Hub initialization and registration
 // complete in < 300ms without network calls.
 func TestNFRStartupLatency(t *testing.T) {
+	skipNFRTimingUnderRace(t)
 	master := make([]byte, EnvelopeKeySize)
 	for i := range master {
 		master[i] = byte(i + 1)

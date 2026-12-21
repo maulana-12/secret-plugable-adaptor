@@ -1,6 +1,6 @@
 # examples/basic/main.go
 
-- imports: 0 exact, 36 lazy (3 specifiers unresolved)
+- imports: 0 exact, 38 lazy (3 specifiers unresolved)
 - `inMemoryAdaptor` (type, line 20)
 - `inMemoryAdaptor.Name` (method, line 24)
 - `inMemoryAdaptor.Get` (method, line 26) calls 0 linked, 1 skipped (external-callee 1)

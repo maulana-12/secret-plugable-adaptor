@@ -33,6 +33,10 @@ Tanggal: 2026-12-21 · Status: **selesai** (lihat Status Eksekusi) · Basis: aud
   `secret/adaptor.go` + `docs/custom-adaptor.md`.
 - ✅ **P2-2** — status `examples/adaptor-trial` di `security-review.md`
   diselaraskan.
+- ✅ **Follow-up CI (2026-12-21)** — CI commit `f1cbd8d` gagal di
+  `go test -race ./...` karena test NFR latency/throughput ikut terukur di
+  bawah instrumentasi race; test timing NFR kini di-skip hanya pada build
+  `-race` (`raceEnabled` build tag), tetap diuji di `go test ./...` non-race.
 
 ## P0 — Wajib sebelum release
 
