@@ -1,18 +1,21 @@
 # Security Review Internal — v1
 
-Tanggal: 2026-12-17 (v1) · Diperbarui: 2026-12-21 (review fitur retensi)
+Tanggal: 2026-12-17 (v1) · Diperbarui: 2026-12-21 (review fitur retensi +
+SecretSpecProvider)
 Scope: core (`secret/`, `internal/`), CLI kit (`cli/`), `cmd/secret-adaptor`,
 `adaptortest/` · Referensi: PRD §8 (model keamanan), §9 (acceptance
 criteria), §10 (NFR), DEC-20261216-140500 (model konsumsi),
 DEC-20261217-090547 (governance break-glass), DEC-20261217-090607 (CLI get),
-DEC-20261221-090852 (retensi/Pruner), DEC-20261221-090857 (default TTL cache).
+DEC-20261221-090852 (retensi/Pruner), DEC-20261221-090857 (default TTL cache),
+DEC-20261221-110531 (SecretSpecProvider).
 
 ## Verdict
 
-**PASS dengan catatan.** Semua 16 acceptance criteria PRD §9 terbukti oleh
+**PASS dengan catatan.** Semua 17 acceptance criteria PRD §9 terbukti oleh
 test otomatis; temuan minor bersifat dokumentasi/UX/catatan desain, bukan
 celahan. CI sekarang meng-enforce guard inti pada setiap push. Review fitur
-retensi versi (2026-12-21) ditambahkan di §Review Retensi Versi di bawah.
+retensi versi (2026-12-21) ditambahkan di §Review Retensi Versi di bawah;
+review SecretSpecProvider/RotateFor (2026-12-21) di §Review SecretSpecProvider.
 
 ## Mapping acceptance criteria PRD §9 → bukti
 
@@ -34,6 +37,7 @@ retensi versi (2026-12-21) ditambahkan di §Review Retensi Versi di bawah.
 | 14 | Tanpa path publik ke plaintext/kunci | `TestNoPublicPlaintextAccessors`; Execute/ops generik mengembalikan hasil jadi; Subscribe metadata-only | ✅ |
 | 15 | Relay zero-plaintext; transplant ditolak | `TestCLIRefreshRelayAndRewrap` (relay byte-identical), guard key `hub_rotate.Relay` | ✅ |
 | 16 | Retensi versi fail-safe (latest dilindungi, umur tak diketahui aman, urutan salah fail-closed, CLI metadata-only) | `TestPruneNeverRetiresLatestVersionForAge`, `TestPruneFailsClosedOnMisorderedVersionList`, `TestVersionTTLNeverDeletesUnknownAge`, `TestRegisterRejectsInvalidRetentionPolicy`, `TestPruneIntervalStopsOnClose`, `TestCLIPruneAppliesRetentionAndLogsMetadataOnly`, `TestCLIPruneErrorsAndUsage` | ✅ |
+| 17 | Deklarasi secret module adaptor fail-closed (spec tervalidasi saat registrasi, multi-op reconcile, oversize ditolak sebelum push, CLI `--op` tegas) | `TestRegisterOpValidatesSecretSpec`, `TestRotateForUsesModuleSecretSpec`, `TestRotateForOpsReconcilesSpecs`, `TestRotateForRejectsOversizeDeclaredSpec`, `TestRotateForRejectsOversizeEncodedFormats`, `TestRotateForOpsFanOutToTargets`, `TestCLIRotateWithModuleSecretSpec`, `TestCLIRotateOpEmptyAndConfigOverrideWarning` | ✅ |
 
 ## Temuan & penanganan
 
@@ -90,6 +94,35 @@ terlama→terbaru tidak bisa diverifikasi otomatis oleh Hub — tetap bergantung
 pada kepatuhan adaptor terhadap kontrak (didokumentasikan di
 `secret/adaptor.go` dan `docs/custom-adaptor.md`). Dengan timestamp tersedia,
 pelanggaran urutan kini fail-closed.
+
+## Review SecretSpecProvider & RotateFor (2026-12-21)
+
+Scope tambahan: `secret/adaptor.go` (`SecretSpec`/`SecretSpecProvider`),
+`secret/registry.go` (`opSecretSpec`), `secret/hub_rotate.go`
+(`RotateFor`/`RotateForOps`), `secret/errors.go`
+(`ErrInvalidSecretSpec`/`ErrSecretSpecConflict`), `cli/cli.go` (flag `--op`),
+`secret/hub_rotate_spec_test.go`. Referensi: DEC-20261221-110531.
+
+Permukaan ancaman baru adalah **modul menentukan bentuk secret yang
+di-generate Hub**; review memastikan deklarasi tetap metadata dan semua
+validasi bentuk/ukuran terjadi di sisi Hub:
+
+| Kontrol | Bukti / Implementasi |
+|---|---|
+| Spec dibaca sekali saat `RegisterOp`; malformed (`EntropyBits` ≤ 0 / bukan kelipatan 8 / format tak dikenal) fail-closed `ErrInvalidSecretSpec` sebelum op masuk registry | `TestRegisterOpValidatesSecretSpec`; `registry.registerOp` → `validateSecretSpec` |
+| Generasi material tetap monopoli Hub (`crypto/rand` → locked buffer → seal → fan-out); modul hanya deklarasi metadata | review kode `generatorForSpec`; `TestRotateForUsesModuleSecretSpec` |
+| Prioritas deterministik: `Generator` eksplisit > spec modul > config rotate CLI > `DefaultGenerator` | `TestRotateForFallsBackToDefault` |
+| Multi-op: `max(EntropyBits)`; format berbeda fail-closed `ErrSecretSpecConflict` | `TestRotateForOpsReconcilesSpecs` |
+| Op tak dikenal fail-closed `ErrOpNotFound` dibungkus nama op (pemanggil `RotateForOps` tahu entri mana yang tak dikenal) | `TestRotateForUnknownOp`; `registry.opSecretSpec` |
+| Oversize ditolak sebelum push: nilai hasil generate melebihi `WithMaxPayloadSize` → `ErrPayloadTooLarge`; panjang encoded (hex 2×, base64url ~1.33×) di-pre-check sebelum generasi | `TestRotateForRejectsOversizeDeclaredSpec`, `TestRotateForRejectsOversizeEncodedFormats` |
+| Fan-out `RotateForOps` ke target eksplisit terverifikasi | `TestRotateForOpsFanOutToTargets` |
+| CLI `--op`: whitespace-only ditolak usage error (bukan fallback diam-diam); warning eksplisit bila mengabaikan `rotate.length`/`format` yang di-set; config tervalidasi sebelum Hub dibangun | `TestCLIRotateWithModuleSecretSpec`, `TestCLIRotateOpEmptyAndConfigOverrideWarning` |
+
+**Batas residual:** spec bersifat deklaratif — Hub memvalidasi bentuk
+(bits/format) dan batas ukuran, bukan kesesuaian kebutuhan bisnis modul;
+modul yang mendeklarasikan lebih kecil dari kebutuhan aslinya adalah risiko
+milik modul tersebut. Validasi tetap fail-closed dan generasi material tidak
+pernah keluar dari Hub.
 
 ## Invarian inti yang terverifikasi
 

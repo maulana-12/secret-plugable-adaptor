@@ -46,10 +46,18 @@ ciphertext; core bebas SDK backend (test dependency rule).
   `RetentionPolicy{KeepVersions, MaxAge}`; `hub.Prune`/ticker
   `WithPruneInterval(d)`; versi latest selalu dilindungi dari TTL; umur
   tidak diketahui aman dan urutan `CreatedAt` mundur fail-closed.
+- Deklarasi kebutuhan secret module adaptor: capability `SecretSpecProvider`
+  (`SecretSpec{EntropyBits, Format}` — dibaca sekali saat `RegisterOp`,
+  malformed fail-closed `ErrInvalidSecretSpec`); API `hub.RotateFor(ctx, ref,
+  op, targets...)` / `hub.RotateForOps` (multi-op: `max(EntropyBits)`, format
+  konflik fail-closed `ErrSecretSpecConflict`); CLI `rotate --op` memakai
+  spec modul.
 
 **Exit criteria**: cron rotate end-to-end dengan fake adaptor; gagal
 per-target → exit 1; `doctor` mendeteksi ulimit `mlock`; `prune` CLI
-menghapus versi stale sesuai policy tanpa menyentuh versi latest.
+menghapus versi stale sesuai policy tanpa menyentuh versi latest;
+`RotateFor`/`RotateForOps` mengikuti `SecretSpec` modul dengan
+konflik/oversize fail-closed.
 
 ## M3 — Watch & Subscriber
 

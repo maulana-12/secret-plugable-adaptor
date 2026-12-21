@@ -9,7 +9,9 @@ opsional. Core tidak bergantung pada framework maupun SDK backend; nilai
 secret hidup di memori terkunci (locked RAM) dan dienkripsi/dekripsi di dalam
 wilayah memori yang diisolasi.
 
-> Status saat ini: **v1 terimplementasi** — core, locked-RAM enclave, CLI kit,
+> Status saat ini: **v1 terimplementasi** (rilis terakhir:
+> [`v0.1.5`](https://github.com/maulana-12/secret-plugable-adaptor/releases/tag/v0.1.5))
+> — core, locked-RAM enclave, CLI kit,
 > dan suite milestone M1–M6 sudah ada; `go test -race ./...` hijau dan CI
 > meng-enforce aturan bebas-SDK pada setiap push. Target timing NFR diukur
 > pada build non-race (test timing di-skip di bawah `-race`). Adaptor produksi
@@ -40,7 +42,9 @@ type Adaptor interface {
 
 Untuk operasi berbentuk bisnis ada peran kedua: `OpAdaptor` (`Name` + `Run`)
 — satu-satunya kode yang melihat plaintext, dijalankan hub di dalam enclave;
-BE hanya menerima hasil jadi.
+BE hanya menerima hasil jadi. Module adaptor dapat mendeklarasikan kebutuhan
+secret-nya (bit/format) lewat capability opsional `SecretSpecProvider` —
+generasi, seal, dan fan-out tetap monopoli hub (`hub.RotateFor`).
 
 Kemampuan lain bersifat opsional dan dideteksi otomatis (capability interface):
 

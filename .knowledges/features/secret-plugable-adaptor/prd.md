@@ -183,6 +183,16 @@ type OpAdaptor interface {
     // in: input non-secret dari BE; return: hasil jadi (bukan plaintext mentah).
     Run(ctx context.Context, plain *Buffer, in []byte) ([]byte, error)
 }
+
+// OPSIONAL (module adaptor) — deklarasi kebutuhan secret yang dikonsumsi op:
+// bit/format. Dibaca sekali saat RegisterOp (malformed fail-closed
+// ErrInvalidSecretSpec). Generasi, seal, dan fan-out tetap monopoli hub:
+// hub.RotateFor / RotateForOps (multi-op: max bits, format konflik =
+// ErrSecretSpecConflict). Prioritas: Generator eksplisit > spec modul >
+// config rotate CLI > DefaultGenerator.
+type SecretSpecProvider interface {
+    SecretSpec() SecretSpec // EntropyBits (kelipatan 8), Format raw|hex|base64url
+}
 ```
 
 **Operasi kripto generik bawaan** — banyak konsumsi tidak butuh op adaptor
@@ -202,6 +212,7 @@ yang diimplementasikan, bukan tipe yang kita buat:
 | Peran | Capability penentu | Contoh implementasi (dibuat pihak ketiga) |
 |---|---|---|
 | Backend secret (vault) | wajib `Name` + `Get`; opsional `Watcher`, `Versioner`, `Writer`, `Rotator`, `Pruner` | GSM, HashiCorp Vault, custom vault-manager |
+| Module adaptor (operasi bisnis) | wajib `Name` + `Run`; opsional `SecretSpecProvider` (deklarasi bit/format secret) | op milik BE (contoh: `examples/basic`) |
 | Crypto (module) | `CryptoAdaptor`: `WrapDEK` / `UnwrapDEK` / `KDF` | Argon2id, KMS-provider, RSA-wrap |
 
 Repo ini hanya menyertakan: fake adaptor untuk test, conformance test kit,
@@ -320,6 +331,13 @@ yang harus eksplisit di config (lihat §7).
     zero karena umur, fail-closed `ErrInvalidVersionOrder` bila urutan
     timestamp melanggar kontrak, tanpa policy aktif/Pruner tidak ada
     penghapusan, dan CLI `prune` hanya mengeluarkan metadata versi.
+17. Deklarasi secret module adaptor: `SecretSpecProvider` dibaca sekali saat
+    `RegisterOp` (malformed fail-closed `ErrInvalidSecretSpec`);
+    `hub.RotateFor` memakai spec modul, `hub.RotateForOps` mengambil
+    `max(EntropyBits)` dan fail-closed `ErrSecretSpecConflict` bila format
+    berbeda; spec/hasil encoded yang oversize ditolak sebelum push (hex 2×,
+    base64url ~1.33×); CLI `rotate --op` whitespace-only ditolak usage error
+    dan memberi warning bila mengabaikan `rotate.length`/`format` eksplisit.
 
 ## 10. Target Non-Fungsional (v1)
 

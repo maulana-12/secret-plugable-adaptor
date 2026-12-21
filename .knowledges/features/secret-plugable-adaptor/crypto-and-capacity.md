@@ -71,6 +71,13 @@ Policy per kelas, precedence: **ref > adaptor > global**.
 menyederhanakan keyring; `duration` membeli kenyamanan rollout. Default
 global = `duration 24h`, dioverride eksplisit di config.
 
+Bentuk nilai secret hasil rotate push juga kini bisa dideklarasikan module
+adaptor: capability `SecretSpecProvider` (`SecretSpec{EntropyBits, Format}`)
+dibaca sekali saat `RegisterOp` dan dipakai `hub.RotateFor`/`RotateForOps`;
+prioritas generator: `Generator` eksplisit > spec modul > config CLI
+(`--op`) > default 256-bit/base64url. Generasi, seal, dan fan-out tetap
+monopoli Hub (DEC-20261221-110531).
+
 ## 5. Queue & backpressure (CPU / RAM penuh)
 
 Semua pekerjaan crypto (Open/Seal/rewrap/KDF) melewati worker pool:
