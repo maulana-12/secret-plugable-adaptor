@@ -46,6 +46,26 @@ func (h *Hub) resolvePruneTargets(ref Ref, targets []string) ([]pruneTarget, err
 	return resolved, nil
 }
 
+// validateVersionOrder enforces the oldest-first ListVersions contract when
+// the backend reports creation times: a non-zero CreatedAt that is earlier
+// than a previously observed non-zero CreatedAt means the list is misordered
+// (e.g. newest-first). The Hub then fails closed before deleting anything.
+// Versions with unknown age are skipped; pure contract enforcement still
+// relies on the adaptor honoring oldest-first when no timestamps exist.
+func validateVersionOrder(infos []VersionInfo) error {
+	var last time.Time
+	for _, info := range infos {
+		if info.CreatedAt.IsZero() {
+			continue
+		}
+		if !last.IsZero() && info.CreatedAt.Before(last) {
+			return fmt.Errorf("%w: version %q is older than a previously listed version", ErrInvalidVersionOrder, info.ID)
+		}
+		last = info.CreatedAt
+	}
+	return nil
+}
+
 // pruneVersions deletes backend versions of targetRef according to the
 // Hub's retention policy, reporting the deleted version identifiers in
 // deletion order. The version list contract is oldest first, so the count
@@ -63,6 +83,9 @@ func (h *Hub) pruneVersions(ctx context.Context, targetRef Ref, pruner Pruner, p
 	infos, err := pruner.ListVersions(ctx, targetRef)
 	if err != nil {
 		return nil, fmt.Errorf("secret: %s: list versions: %w", formatRef(targetRef), err)
+	}
+	if err := validateVersionOrder(infos); err != nil {
+		return nil, fmt.Errorf("secret: %s: %w", formatRef(targetRef), err)
 	}
 	if len(infos) == 0 {
 		return nil, nil

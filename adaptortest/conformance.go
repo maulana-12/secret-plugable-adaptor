@@ -192,7 +192,8 @@ func Conformance(t *testing.T, a secret.Adaptor) {
 				t.Fatalf("ListVersions returned %d versions, want >= 3", len(versions))
 			}
 			seen := make(map[string]struct{}, len(versions))
-			timesKnown := 0
+			lastKnown := time.Time{}
+			lastKnownID := ""
 			for _, info := range versions {
 				if info.ID == "" {
 					t.Fatal("version identifiers must be non-empty")
@@ -202,16 +203,13 @@ func Conformance(t *testing.T, a secret.Adaptor) {
 				}
 				seen[info.ID] = struct{}{}
 				if !info.CreatedAt.IsZero() {
-					timesKnown++
-				}
-			}
-			// When the backend reports creation times they must be
-			// non-decreasing across the oldest-first ordering.
-			if timesKnown == len(versions) {
-				for i := 1; i < len(versions); i++ {
-					if versions[i].CreatedAt.Before(versions[i-1].CreatedAt) {
-						t.Fatalf("CreatedAt decreases between %q and %q", versions[i-1].ID, versions[i].ID)
+					// When the backend reports creation times they must be
+					// non-decreasing across the oldest-first ordering.
+					if !lastKnown.IsZero() && info.CreatedAt.Before(lastKnown) {
+						t.Fatalf("CreatedAt decreases between %q and %q", lastKnownID, info.ID)
 					}
+					lastKnown = info.CreatedAt
+					lastKnownID = info.ID
 				}
 			}
 

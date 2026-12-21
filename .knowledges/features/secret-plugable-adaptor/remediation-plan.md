@@ -28,11 +28,15 @@ Tanggal: 2026-12-21 · Status: **selesai** (lihat Status Eksekusi) · Basis: aud
 - ✅ **P1-3** — DEC-20261221-090857: default TTL cache global 5 menit, tanpa
   tabel TTL otomatis per jenis vault; bullet PRD §11 dipindah ke daftar
   resolved.
-- ✅ **P2-1** — `adaptortest.Conformance` sudah memverifikasi urutan
-  `ListVersions` lewat `CreatedAt` non-decreasing; kontrak diperjelas di
-  `secret/adaptor.go` + `docs/custom-adaptor.md`.
+- ✅ **P2-1** — Hardening urutan `ListVersions`: Hub memvalidasi `CreatedAt`
+  non-decreasing (termasuk sebagian zero) dan fail-closed
+  `ErrInvalidVersionOrder` tanpa menghapus apa pun; test
+  `TestPruneFailsClosedOnMisorderedVersionList`; conformance diperketat;
+  kontrak `secret/adaptor.go` + `docs/custom-adaptor.md` diperjelas.
 - ✅ **P2-2** — status `examples/adaptor-trial` di `security-review.md`
   diselaraskan.
+- ✅ **P2-3** — Security review fitur retensi/CLI `prune` ditambahkan ke
+  `security-review.md` (AC PRD #16, kontrol fail-safe, F3/F4, batas residual).
 - ✅ **Follow-up CI (2026-12-21)** — CI commit `f1cbd8d` gagal di
   `go test -race ./...` karena test NFR latency/throughput ikut terukur di
   bawah instrumentasi race; test timing NFR kini di-skip hanya pada build

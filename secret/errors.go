@@ -76,4 +76,9 @@ var (
 	// Deletion is irreversible, so the policy must come from explicit
 	// configuration, never from an ad-hoc call.
 	ErrRetentionPolicyNotConfigured = errors.New("secret: max-versions retention policy not configured")
+
+	// ErrInvalidVersionOrder is returned when Pruner.ListVersions reports
+	// CreatedAt timestamps that go backwards against the oldest-first
+	// contract. The Hub fails closed without deleting anything.
+	ErrInvalidVersionOrder = errors.New("secret: version list is not ordered oldest first")
 )

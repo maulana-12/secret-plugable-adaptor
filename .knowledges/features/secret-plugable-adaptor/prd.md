@@ -293,6 +293,11 @@ yang harus eksplisit di config (lihat §7).
     `OpAdaptor.Run` (fake op membuktikan); `Subscribe` hanya metadata.
 15. Relay antar adaptor berjalan tanpa membuka enclave (zero-plaintext);
     transplant ciphertext lintas key ditolak (AAD key-bound).
+16. Retensi versi: `Pruner`/`RetentionPolicy` opt-in; Hub tidak pernah
+    menghapus versi latest karena umur, tidak menghapus versi ber-`CreatedAt`
+    zero karena umur, fail-closed `ErrInvalidVersionOrder` bila urutan
+    timestamp melanggar kontrak, tanpa policy aktif/Pruner tidak ada
+    penghapusan, dan CLI `prune` hanya mengeluarkan metadata versi.
 
 ## 10. Target Non-Fungsional (v1)
 

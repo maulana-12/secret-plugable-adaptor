@@ -1,15 +1,18 @@
 # Security Review Internal — v1
 
-Tanggal: 2026-12-17 · Scope: core (`secret/`, `internal/`), CLI kit (`cli/`),
-`cmd/secret-adaptor`, `adaptortest/` · Referensi: PRD §8 (model keamanan),
-§9 (acceptance criteria), §10 (NFR), DEC-20261216-140500 (model konsumsi),
-DEC-20261217-090547 (governance break-glass), DEC-20261217-090607 (CLI get).
+Tanggal: 2026-12-17 (v1) · Diperbarui: 2026-12-21 (review fitur retensi)
+Scope: core (`secret/`, `internal/`), CLI kit (`cli/`), `cmd/secret-adaptor`,
+`adaptortest/` · Referensi: PRD §8 (model keamanan), §9 (acceptance
+criteria), §10 (NFR), DEC-20261216-140500 (model konsumsi),
+DEC-20261217-090547 (governance break-glass), DEC-20261217-090607 (CLI get),
+DEC-20261221-090852 (retensi/Pruner), DEC-20261221-090857 (default TTL cache).
 
 ## Verdict
 
-**PASS dengan catatan.** Semua 15 acceptance criteria PRD §9 terbukti oleh
-test otomatis; dua temuan minor bersifat dokumentasi/UX, bukan celahan.
-CI sekarang meng-enforce guard inti pada setiap push.
+**PASS dengan catatan.** Semua 16 acceptance criteria PRD §9 terbukti oleh
+test otomatis; temuan minor bersifat dokumentasi/UX/catatan desain, bukan
+celahan. CI sekarang meng-enforce guard inti pada setiap push. Review fitur
+retensi versi (2026-12-21) ditambahkan di §Review Retensi Versi di bawah.
 
 ## Mapping acceptance criteria PRD §9 → bukti
 
@@ -30,6 +33,7 @@ CI sekarang meng-enforce guard inti pada setiap push.
 | 13 | Repo tanpa adaptor produksi | `cmd/secret-adaptor.registerAdaptors()` kosong (hanya contoh komentar); guard deps | ✅ |
 | 14 | Tanpa path publik ke plaintext/kunci | `TestNoPublicPlaintextAccessors`; Execute/ops generik mengembalikan hasil jadi; Subscribe metadata-only | ✅ |
 | 15 | Relay zero-plaintext; transplant ditolak | `TestCLIRefreshRelayAndRewrap` (relay byte-identical), guard key `hub_rotate.Relay` | ✅ |
+| 16 | Retensi versi fail-safe (latest dilindungi, umur tak diketahui aman, urutan salah fail-closed, CLI metadata-only) | `TestPruneNeverRetiresLatestVersionForAge`, `TestPruneFailsClosedOnMisorderedVersionList`, `TestVersionTTLNeverDeletesUnknownAge`, `TestRegisterRejectsInvalidRetentionPolicy`, `TestPruneIntervalStopsOnClose`, `TestCLIPruneAppliesRetentionAndLogsMetadataOnly`, `TestCLIPruneErrorsAndUsage` | ✅ |
 
 ## Temuan & penanganan
 
@@ -49,6 +53,43 @@ dan `benchmark-results.md` tidak memuat nilai.
 **F2 (minor, docs) — README status stale.** Status line masih "belum ada
 kode produksi" padahal v1 terimplementasi. Diperbaiki pada commit yang sama
 dengan review ini (status v1 + daftar command sesuai implementasi).
+
+**F3 (minor, by design) — prune loop best-effort.** `WithPruneInterval`
+menelan error per tick dan mencoba lagi tick berikutnya; kegagalan
+`DeleteVersion` per versi tetap diaudit dan `hub.Prune` manual mengembalikan
+error gabungan (`errors.Join`). Tidak ada kegagalan diam-diam pada jalur
+manual/cron; jalur ticker terdokumentasi best-effort.
+
+**F4 (minor, docs) — `MaxAge` vs rollout window.** `MaxAge` lebih pendek dari
+jendela rollout/transisi dapat menghapus versi pinned yang masih dipakai;
+didokumentasikan di `docs/custom-adaptor.md` aturan `Pruner`.
+
+## Review Retensi Versi & CLI prune (2026-12-21)
+
+Scope tambahan: `secret/hub_prune.go`, `secret/hub_prune_loop.go`,
+`secret/errors.go` (`ErrInvalidVersionOrder`), `cli/prune.go`, test terkait.
+Referensi: DEC-20261221-090852, PRD §9 AC #16.
+
+Permukaan ancaman baru adalah **penghapusan versi** (ireversibel), sehingga
+review fokus pada fail-safe dan otorisasi:
+
+| Kontrol | Bukti / Implementasi |
+|---|---|
+| Opt-in murni: tanpa `Pruner` atau policy aktif (`KeepVersions==0 && MaxAge==0`) tidak ada penghapusan; `Prune` mengembalikan `ErrRetentionPolicyNotConfigured` | `TestPruneValidatesPolicyAndCapability`, `TestRotateWithoutPolicyNeverDeletes`, `TestCLIPruneErrorsAndUsage` |
+| Bound negatif ditolak saat registrasi | `TestRegisterRejectsInvalidRetentionPolicy` |
+| Versi latest (elemen terakhir) tidak pernah dihapus karena umur | `TestPruneNeverRetiresLatestVersionForAge` |
+| Versi dengan `CreatedAt` zero (umur tak diketahui) tidak pernah dihapus karena umur | `TestVersionTTLNeverDeletesUnknownAge` |
+| Urutan `ListVersions` yang melanggar kontrak (timestamp mundur) → fail-closed `ErrInvalidVersionOrder`, nol penghapusan | `TestPruneFailsClosedOnMisorderedVersionList`; conformance memeriksa `CreatedAt` non-decreasing (termasuk sebagian zero) |
+| Background loop berhenti deterministik saat `Close` (cancel + tunggu `pruneDone`), tracker ref bounded (LRU 4096) | `TestPruneIntervalStopsOnClose`, `TestPruneIntervalRetiresTrackedExpiredVersions`, `TestRefTrackerBounded` |
+| Audit prune value-free (hanya Ref + id versi + outcome; tanpa ciphertext/plaintext/key) | `TestRotateEnforcesMaxVersions`, `TestRelayEnforcesRetentionOnDestination`, `TestRotateRetentionFailureIsReported` |
+| CLI `prune` tipis → `hub.Prune`, output metadata versi saja; payload/envelope tidak pernah tercetak | `TestCLIPruneAppliesRetentionAndLogsMetadataOnly` |
+| Tidak menyentuh enclave/plaintext: prune hanya metadata versi + delete | review kode `hub_prune.go`/`prune.go` |
+
+**Batas residual:** bila backend melaporkan semua `CreatedAt` zero, urutan
+terlama→terbaru tidak bisa diverifikasi otomatis oleh Hub — tetap bergantung
+pada kepatuhan adaptor terhadap kontrak (didokumentasikan di
+`secret/adaptor.go` dan `docs/custom-adaptor.md`). Dengan timestamp tersedia,
+pelanggaran urutan kini fail-closed.
 
 ## Invarian inti yang terverifikasi
 

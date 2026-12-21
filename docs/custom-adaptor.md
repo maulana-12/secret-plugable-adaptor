@@ -216,6 +216,13 @@ Aturan `Pruner`:
   sudah melewati `MaxAge`. `KeepVersions` tetap menentukan jendela jumlah;
   tanpa perlindungan ini, key yang tidak berotasi dalam waktu lama bisa
   kehilangan nilai terakhirnya.
+- **Urutan tidak valid = fail-closed:** bila `CreatedAt` dilaporkan dan
+  waktunya mundur terhadap kontrak terlama→terbaru, Hub mengembalikan
+  `ErrInvalidVersionOrder` dan tidak menghapus apa pun. Bila semua timestamp
+  zero, urutan tetap mengandalkan kepatuhan adaptor terhadap kontrak (tidak
+  bisa diverifikasi otomatis).
+- **MaxAge vs rollout:** setel `MaxAge` lebih panjang dari jendela transisi
+  envelope/rollout agar versi pinned yang masih dipakai tidak terhapus.
 - `DeleteVersion` boleh berarti soft-delete (Vault KV) atau destroy (GSM) —
   dokumentasikan pilihan Anda; conformance hanya menuntut versi terhapus
   tidak ter-list lagi dan pinned read-nya gagal (fail-closed).
@@ -611,6 +618,7 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `ErrWriterNotSupported` | target Rotate/Relay tidak implement `Writer` |
 | `ErrPrunerNotSupported` | target Prune tidak implement `Pruner` |
 | `ErrRetentionPolicyNotConfigured` | Prune dipanggil tapi tidak ada target yang mendeklarasikan `RetentionPolicy` aktif |
+| `ErrInvalidVersionOrder` | `ListVersions` melaporkan `CreatedAt` mundur (melanggar urutan terlama→terbaru) — fail-closed, tidak ada yang dihapus |
 | `ErrHubClosed` | Hub dipakai setelah `Close` |
 
 Adaptor dan op Anda bebas mengembalikan error sendiri — bungkus dengan

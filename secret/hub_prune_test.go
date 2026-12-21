@@ -553,6 +553,41 @@ func TestPruneNeverRetiresLatestVersionForAge(t *testing.T) {
 	}
 }
 
+func TestPruneFailsClosedOnMisorderedVersionList(t *testing.T) {
+	master := newTestMaster(t)
+	hub, err := newTestHub(t, master)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 1})
+	if err := hub.Register(rv); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := hub.SetDefault("rv"); err != nil {
+		t.Fatalf("SetDefault: %v", err)
+	}
+
+	ref := Ref{Key: "db/password"}
+	now := time.Now().UTC()
+	// Violates the oldest-first contract: newer timestamp listed first.
+	rv.seedAt(ref.Key, "newer-first", now.Add(-time.Hour), []byte("a"))
+	rv.seedAt(ref.Key, "older-last", now.Add(-2*time.Hour), []byte("b"))
+
+	deleted, err := hub.Prune(context.Background(), ref)
+	if !errors.Is(err, ErrInvalidVersionOrder) {
+		t.Fatalf("Prune error = %v, want ErrInvalidVersionOrder", err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("deleted versions = %v, want none on misordered list", deleted)
+	}
+	if got := rv.versionCount(ref.Key); got != 2 {
+		t.Fatalf("backend holds %d versions, want 2 (fail-closed)", got)
+	}
+}
+
 func TestVersionTTLOverridesKeepWindowForExpiredVersions(t *testing.T) {
 	master := newTestMaster(t)
 	hub, err := newTestHub(t, master)
