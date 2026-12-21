@@ -500,6 +500,8 @@ Aturan:
   `hub.Rotate(ctx, ref, gen, targets...)` atau `secret.GeneratorForSpec(spec)`.
 - Di CLI: `secret-adaptor rotate --ref ... --op hmac-sha256` memakai spec modul;
   tanpa `--op`, config `rotate.length`/`rotate.format` global tetap berlaku.
+  Saat `--op` mengabaikan config rotate yang di-set eksplisit, CLI mencetak
+  warning; `--op` kosong/whitespace ditolak sebagai usage error.
 
 ### 2.6 Uji conformance module adapter
 

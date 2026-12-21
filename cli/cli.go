@@ -463,6 +463,26 @@ func runRotate(ctx context.Context, args []string, opts Options, stdout, stderr 
 	}
 
 	opName := strings.TrimSpace(opRaw)
+	if opRaw != "" && opName == "" {
+		fmt.Fprintf(stderr, "secret-adaptor rotate: --op must name a registered module adaptor\n")
+		return ExitUsage
+	}
+	if opName != "" && (cfg.Rotate.Length != DefaultRotateLength || cfg.Rotate.Format != DefaultRotateFormat) {
+		fmt.Fprintf(stderr, "secret-adaptor rotate: warning: --op %q uses the module SecretSpec; ignoring rotate config (length=%d format=%q)\n", opName, cfg.Rotate.Length, cfg.Rotate.Format)
+	}
+
+	// Validate the rotate config before constructing the Hub so an invalid
+	// global config fails without building adaptors or acquiring locked RAM.
+	var gen secret.Generator
+	if opName == "" {
+		var berr error
+		gen, berr = buildRotateGenerator(cfg.Rotate)
+		if berr != nil {
+			fmt.Fprintf(stderr, "secret-adaptor rotate: %v\n", berr)
+			return ExitError
+		}
+	}
+
 	hub, err := buildHub(ctx, cfg, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "secret-adaptor rotate: %v\n", err)
@@ -473,11 +493,7 @@ func runRotate(ctx context.Context, args []string, opts Options, stdout, stderr 
 	if opName != "" {
 		err = hub.RotateFor(ctx, ref, opName, targets...)
 	} else {
-		var gen secret.Generator
-		gen, err = buildRotateGenerator(cfg.Rotate)
-		if err == nil {
-			err = hub.Rotate(ctx, ref, gen, targets...)
-		}
+		err = hub.Rotate(ctx, ref, gen, targets...)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "rotate ref=%s status=error err=%v\n", formatCLIEventRef(ref), err)

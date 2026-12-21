@@ -1,10 +1,12 @@
 package secret
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -214,8 +216,14 @@ func TestRotateForUnknownOp(t *testing.T) {
 	}
 	defer func() { _ = hub.Close() }()
 
-	if err := hub.RotateFor(context.Background(), Ref{Adaptor: "vault", Key: "k"}, "ghost"); !errors.Is(err, ErrOpNotFound) {
+	err = hub.RotateFor(context.Background(), Ref{Adaptor: "vault", Key: "k"}, "ghost")
+	if !errors.Is(err, ErrOpNotFound) {
 		t.Fatalf("want ErrOpNotFound, got %v", err)
+	}
+	// The error must name the offending op so multi-op callers can tell
+	// which entry was unknown.
+	if !strings.Contains(err.Error(), `"ghost"`) {
+		t.Fatalf("error should name the unknown op, got %v", err)
 	}
 }
 
@@ -284,5 +292,99 @@ func TestRotateForRejectsOversizeDeclaredSpec(t *testing.T) {
 	err = hub.RotateFor(context.Background(), Ref{Adaptor: "vault", Key: "k"}, "big")
 	if !errors.Is(err, ErrPayloadTooLarge) {
 		t.Fatalf("want ErrPayloadTooLarge, got %v", err)
+	}
+}
+
+// Encoded formats expand the raw entropy (hex 2x, base64url ~1.33x), so a
+// spec that fits as raw can still exceed maxPayload after encoding. The
+// pre-check in RotateForOps must reject them before generation.
+func TestRotateForRejectsOversizeEncodedFormats(t *testing.T) {
+	master := newTestMaster(t)
+	hub, err := newTestHub(t, master, WithMaxPayloadSize(16))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	vault := newWritableFakeVault("vault")
+	opHex := &specOp{
+		fakeOp: &fakeOp{name: "op-hex"},
+		spec:   SecretSpec{EntropyBits: 128, Format: SecretFormatHex},
+	}
+	opB64 := &specOp{
+		fakeOp: &fakeOp{name: "op-b64"},
+		spec:   SecretSpec{EntropyBits: 128, Format: SecretFormatBase64URL},
+	}
+	if err := hub.Register(vault); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	for _, o := range []OpAdaptor{opHex, opB64} {
+		if err := hub.RegisterOp(o); err != nil {
+			t.Fatalf("RegisterOp: %v", err)
+		}
+	}
+
+	// 128-bit entropy encodes to 32 bytes (hex) and 22 bytes (base64url);
+	// both must trip the pre-check against maxPayload=16 without generating.
+	cases := []struct {
+		name string
+		op   string
+	}{
+		{name: "hex", op: "op-hex"},
+		{name: "base64url", op: "op-b64"},
+	}
+	for _, tc := range cases {
+		err := hub.RotateFor(context.Background(), Ref{Adaptor: "vault", Key: "svc/k"}, tc.op)
+		if !errors.Is(err, ErrPayloadTooLarge) {
+			t.Fatalf("%s: want ErrPayloadTooLarge, got %v", tc.name, err)
+		}
+	}
+}
+
+// RotateForOps must fan out to every explicitly named Writer target, not
+// just ref.Adaptor or the default.
+func TestRotateForOpsFanOutToTargets(t *testing.T) {
+	master := newTestMaster(t)
+	hub, err := newTestHub(t, master)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	primary := newWritableFakeVault("primary")
+	replica := newWritableFakeVault("replica")
+	op := &specOp{
+		fakeOp: &fakeOp{name: "shared", out: []byte("ok")},
+		spec:   SecretSpec{EntropyBits: 128, Format: SecretFormatRaw},
+	}
+	for _, a := range []Adaptor{primary, replica} {
+		if err := hub.Register(a); err != nil {
+			t.Fatalf("Register %s: %v", a.Name(), err)
+		}
+	}
+	if err := hub.RegisterOp(op); err != nil {
+		t.Fatalf("RegisterOp: %v", err)
+	}
+
+	ref := Ref{Key: "svc/shared"}
+	if err := hub.RotateForOps(context.Background(), ref, []string{"shared"}, "primary", "replica"); err != nil {
+		t.Fatalf("RotateForOps: %v", err)
+	}
+
+	// Both targets received the sealed envelope (never plaintext).
+	for _, v := range []*writableFakeVault{primary, replica} {
+		v.fakeVault.mu.Lock()
+		stored := v.fakeVault.blobs["svc/shared"]
+		v.fakeVault.mu.Unlock()
+		if !bytes.HasPrefix(stored, []byte("spa1|")) {
+			t.Fatalf("%s: expected sealed spa1 envelope, got %q", v.name, stored)
+		}
+	}
+
+	if _, err := hub.Execute(context.Background(), Ref{Adaptor: "primary", Key: "svc/shared"}, "shared", nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(op.saw) != 16 {
+		t.Fatalf("stored secret len = %d, want 16 (128-bit raw spec)", len(op.saw))
 	}
 }

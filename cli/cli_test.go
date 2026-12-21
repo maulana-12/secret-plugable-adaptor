@@ -284,6 +284,94 @@ func TestCLIRotateWithModuleSecretSpec(t *testing.T) {
 	if code != ExitError {
 		t.Fatalf("rotate --op ghost exit code = %d, want 1", code)
 	}
+	if !strings.Contains(stderr.String(), `"ghost"`) {
+		t.Fatalf("rotate --op ghost error should name the op, stderr=%s", stderr.String())
+	}
+}
+
+func TestCLIRotateOpEmptyAndConfigOverrideWarning(t *testing.T) {
+	cfgPath := writeTestConfigFile(t, `{
+		"default": "primary",
+		"adaptors": {
+			"primary": { "type": "fake" }
+		},
+		"rotate": { "length": 24, "format": "hex" }
+	}`)
+
+	primary := newCLITestVault("primary")
+	kp, err := secret.NewStaticKeyProvider("k1", testMasterBytes(20))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider: %v", err)
+	}
+	defer func() { _ = kp.Close() }()
+
+	op := &cliSpecOp{
+		name: "hmac-128",
+		spec: secret.SecretSpec{EntropyBits: 128, Format: secret.SecretFormatRaw},
+	}
+	var stdout, stderr bytes.Buffer
+	opts := Options{
+		Adaptors: map[string]AdaptorFactory{
+			"fake": func(_ context.Context, ac AdaptorConfig) (secret.Adaptor, error) {
+				return primary, nil
+			},
+		},
+		KeyProvider: func(_ context.Context, _ Config) (secret.KeyProvider, error) {
+			return kp, nil
+		},
+		OpAdaptors: func(_ context.Context, _ Config) ([]secret.OpAdaptor, error) {
+			return []secret.OpAdaptor{op}, nil
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}
+
+	// A whitespace-only --op is a usage error, not a silent fallback to the
+	// global rotate config.
+	code := Run(context.Background(), []string{
+		"rotate",
+		"--config", cfgPath,
+		"--ref", "svc/hmac-key",
+		"--op", "   ",
+	}, opts)
+	if code != ExitUsage {
+		t.Fatalf("whitespace --op exit code = %d, want %d; stderr=%s", code, ExitUsage, stderr.String())
+	}
+
+	// --op wins over the configured rotate.length/rotate.format and warns.
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{
+		"rotate",
+		"--config", cfgPath,
+		"--ref", "svc/hmac-key",
+		"--op", "hmac-128",
+	}, opts)
+	if code != ExitOK {
+		t.Fatalf("rotate --op exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning") {
+		t.Fatalf("expected --op override warning on stderr, got %q", stderr.String())
+	}
+
+	// Execute through a fresh hub so the op runs and reports the stored
+	// plaintext length: the module spec (128-bit raw) must win over
+	// rotate.length=24 hex.
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	hub, err := buildHub(context.Background(), cfg, opts)
+	if err != nil {
+		t.Fatalf("buildHub: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+	if _, err := hub.Execute(context.Background(), secret.Ref{Adaptor: "primary", Key: "svc/hmac-key"}, "hmac-128", nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if op.sawLen != 16 {
+		t.Fatalf("stored plaintext len = %d, want 16 (128-bit raw spec)", op.sawLen)
+	}
 }
 
 func TestCLIRefreshRelayAndRewrap(t *testing.T) {

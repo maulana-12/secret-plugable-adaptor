@@ -84,12 +84,13 @@ func (r *registry) registerOp(o OpAdaptor) error {
 
 // opSecretSpec returns the SecretSpec declared by a registered operation
 // adaptor (zero when it does not implement SecretSpecProvider). Unknown names
-// fail closed with ErrOpNotFound.
+// fail closed with ErrOpNotFound, wrapped with the offending name so callers
+// of multi-op APIs (RotateForOps) can tell which entry was unknown.
 func (r *registry) opSecretSpec(name string) (SecretSpec, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if _, ok := r.ops[name]; !ok {
-		return SecretSpec{}, ErrOpNotFound
+		return SecretSpec{}, fmt.Errorf("%w: %q", ErrOpNotFound, name)
 	}
 	return r.opSpecs[name], nil
 }
