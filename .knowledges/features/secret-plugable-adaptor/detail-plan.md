@@ -22,7 +22,8 @@ RAM) ada di `crypto-and-capacity.md`.
 │                            duplikat) — binary final dirakit BE dengan
 │                            adaptor pilihan mereka.
 ├── cmd/secret-adaptor/      Main contoh perakitan CLI: rotate | refresh |
-│                            watch | rewrap | prune | doctor. stdlib flag + json.
+│                            get | relay | watch | rewrap | prune | doctor.
+│                            stdlib flag + json.
 └── examples/
     ├── basic/               New → Register/RegisterOp → SetDefault → Execute.
     └── cron-rotate/         Config + systemd timer + fan-out replica.

@@ -142,7 +142,7 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
 1. **M1** Core & isolasi memori
 2. **M2** Rotasi push + CLI cron + keyring/transition
 3. **M3** Watch & subscriber
-4. **M4** Adaptor bawaan (GSM, Vault, custom)
+4. **M4** Kontrak adaptor & ekosistem
 5. **M5** Hardening & dokumentasi
 6. **M6** Kapasitas, Spot & crypto adaptor
 
