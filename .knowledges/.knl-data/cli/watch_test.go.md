@@ -1,6 +1,6 @@
 # cli/watch_test.go
 
-- imports: 0 exact, 38 lazy (17 specifiers unresolved)
+- imports: 0 exact, 39 lazy (17 specifiers unresolved)
 - `childDeliveryCapture` (type, line 25)
 - `TestWatchChildHelper` (function, line 34) calls 0 linked, 17 skipped (external-callee 11, local-receiver 6)
 - `watchTestVault` (type, line 76)

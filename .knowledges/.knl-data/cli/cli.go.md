@@ -1,6 +1,6 @@
 # cli/cli.go
 
-- imports: 0 exact, 38 lazy (12 specifiers unresolved)
+- imports: 0 exact, 39 lazy (12 specifiers unresolved)
 - `AdaptorFactory` (type, line 33)
 - `KeyProviderFactory` (type, line 37)
 - `KeyProviderByIDFactory` (type, line 41)
@@ -18,8 +18,8 @@
 - `runRegisteredSubcommand` (function, line 239) calls 1 linked, 15 skipped (external-callee 13, local-receiver 2)
 - `buildHub` (function, line 293) calls 9 linked, 28 skipped (local-receiver 6, external-callee 20, ambiguous-callee 2)
 - `buildRotateGenerator` (function, line 394) calls 4 linked, 18 skipped (local-receiver 4, external-callee 14)
-- `runRotate` (function, line 436) calls 7 linked, 15 skipped (local-receiver 3, external-callee 12)
-- `runRefresh` (function, line 490) calls 6 linked, 6 skipped (local-receiver 2, external-callee 4)
-- `runRelay` (function, line 522) calls 8 linked, 9 skipped (local-receiver 4, external-callee 5)
-- `runRewrap` (function, line 559) calls 7 linked, 12 skipped (local-receiver 6, external-callee 6)
-- `formatCLIEventRef` (function, line 615)
+- `runRotate` (function, line 436) calls 8 linked, 16 skipped (local-receiver 4, external-callee 12)
+- `runRefresh` (function, line 495) calls 6 linked, 6 skipped (local-receiver 2, external-callee 4)
+- `runRelay` (function, line 527) calls 8 linked, 9 skipped (local-receiver 4, external-callee 5)
+- `runRewrap` (function, line 564) calls 7 linked, 12 skipped (local-receiver 6, external-callee 6)
+- `formatCLIEventRef` (function, line 620)

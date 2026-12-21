@@ -1,6 +1,6 @@
 # cli/config_test.go
 
-- imports: 0 exact, 38 lazy (9 specifiers unresolved)
+- imports: 0 exact, 39 lazy (9 specifiers unresolved)
 - `TestParseConfig_DefaultsAndRawAdaptorConfigs` (function, line 17) calls 2 linked, 19 skipped (local-receiver 16, external-callee 3)
 - `TestConfig_TransitionPrecedence_RefOverAdaptorOverGlobal` (function, line 83) calls 1 linked, 8 skipped (local-receiver 8)
 - `TestConfig_PlaintextRefsAndRefPolicyFor` (function, line 172) calls 1 linked, 15 skipped (local-receiver 13, external-callee 2)

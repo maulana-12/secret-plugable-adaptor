@@ -461,7 +461,47 @@ Selain `Execute`, Hub juga menyediakan crypto sebagai layanan gaya KMS yang
 bekerja dengan pola yang sama (kunci tidak pernah keluar):
 `hub.Encrypt/Decrypt/Sign/HMAC/Verify(ctx, ref, data)`.
 
-### 2.5 Uji conformance module adapter
+### 2.5 `SecretSpecProvider` — modul mendeklarasikan bit & format secret
+
+Tiap module adaptor tahu kebutuhan secret-nya sendiri (mis. kunci HMAC 256-bit
+raw vs API key 128-bit base64url). Implementasi capability opsional
+`SecretSpecProvider` agar Hub memakai spesifikasi modul saat rotasi:
+
+```go
+type SecretSpec struct {
+    EntropyBits int          // kelipatan 8; mis. 256 = 32 byte acak
+    Format      SecretFormat // secret.SecretFormatRaw | SecretFormatHex | SecretFormatBase64URL
+}
+
+type SecretSpecProvider interface {
+    SecretSpec() SecretSpec
+}
+
+func (SignOp) SecretSpec() secret.SecretSpec {
+    return secret.SecretSpec{EntropyBits: 256, Format: secret.SecretFormatRaw}
+}
+```
+
+Aturan:
+
+- `SecretSpec()` dibaca **sekali saat `RegisterOp`**; spec malformed (bits
+  bukan kelipatan 8, format tak dikenal, atau hanya salah satu field terisi)
+  ditolak fail-closed dengan `secret.ErrInvalidSecretSpec`.
+- Spec nol (`SecretSpec{}`) berarti tidak mendeklarasikan apa pun → fallback ke
+  `DefaultGenerator` (256-bit entropy, base64url).
+- Rotasi memakai modul: `hub.RotateFor(ctx, ref, "hmac-sha256", targets...)`.
+  Untuk satu ref yang dikonsumsi beberapa modul pakai
+  `hub.RotateForOps(ctx, ref, []string{"op-a", "op-b"}, targets...)` — spec
+  kompatibel digabung dengan mengambil `max(EntropyBits)`; format berbeda
+  fail-closed dengan `secret.ErrSecretSpecConflict`.
+- Hub tetap yang menghasilkan `crypto/rand`, mengunci ke locked RAM,
+  men-seal envelope, dan fan-out — modul hanya mendeklarasikan kebutuhan.
+- Generator eksplisit tetap menang untuk format terstruktur:
+  `hub.Rotate(ctx, ref, gen, targets...)` atau `secret.GeneratorForSpec(spec)`.
+- Di CLI: `secret-adaptor rotate --ref ... --op hmac-sha256` memakai spec modul;
+  tanpa `--op`, config `rotate.length`/`rotate.format` global tetap berlaku.
+
+### 2.6 Uji conformance module adapter
 
 ```go
 func TestConformanceOp(t *testing.T) {
@@ -472,12 +512,14 @@ func TestConformanceOp(t *testing.T) {
 }
 ```
 
-### 2.6 Checklist module adapter
+### 2.7 Checklist module adapter
 
 - [ ] Plaintext hanya disentuh di dalam `Reveal`; tidak ada salinan heap
 - [ ] Hasil `Run` adalah **output jadi** — conformance menolak kebocoran
 - [ ] Buffer nil/destroyed → `secret.ErrBufferDestroyed` (fail-closed)
 - [ ] `ctx` dihormati; panic aman (Hub yang recover, tapi jangan mengandalkan)
+- [ ] Bila butuh ukuran/format secret tertentu: implement `SecretSpec()` dan
+      rotasi lewat `hub.RotateFor`/`hub.RotateForOps` (atau CLI `--op`)
 - [ ] Lolos `adaptortest.ConformanceOp`
 
 ---
@@ -571,14 +613,24 @@ defer unsubscribe()
 modul (CLI `secret-adaptor rotate` hanyalah wrapper tipis untuk cron):
 
 ```go
-err := hub.Rotate(ctx, secret.Ref{Key: "service/jwt-key"}, nil, "corpvault")
-// gen nil = secret.DefaultGenerator(); targets opsional — kosong = ref.Adaptor
-// atau default adaptor; sebut beberapa nama untuk fan-out eksplisit.
+// Pilihan 1: modul mendeklarasikan kebutuhan secret-nya (SecretSpecProvider).
+err := hub.RotateFor(ctx, secret.Ref{Key: "service/jwt-key"}, "hmac-sha256", "corpvault")
+
+// Pilihan 2: generator default/eksplisit; gen nil -> DefaultGenerator().
+err = hub.Rotate(ctx, secret.Ref{Key: "service/jwt-key"}, nil, "corpvault")
+// targets opsional — kosong = ref.Adaptor atau default adaptor; sebut beberapa
+// nama untuk fan-out eksplisit.
 ```
+
+Urutan prioritas: `Generator` eksplisit > `SecretSpec` modul
+(`RotateFor`/`RotateForOps` atau CLI `--op`) > config `rotate` CLI >
+`DefaultGenerator` 256-bit/base64url.
 
 Generator kustom (mis. menghasilkan API key berformat tertentu) tinggal
 menyediakan `secret.Generator`: `func(ctx) (*secret.Buffer, error)` — buat
 material lewat `secret.NewBuffer(b)` (ter-lock, dan `b` di-wipe), bukan heap.
+Untuk secret acak berformat standar bisa juga pakai
+`secret.GeneratorForSpec(spec)`.
 
 ### 3.3 Prasyarat runtime locked RAM
 
@@ -600,6 +652,8 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `hub.Execute(ctx, ref, op, in)` | jalankan module adapter | `Adaptor` + `OpAdaptor` |
 | `hub.Refresh(ctx, ref)` | paksa re-pull + update cache | `Adaptor` |
 | `hub.Rotate(ctx, ref, gen, targets...)` | generate→seal→push versi baru | `Writer` pada target |
+| `hub.RotateFor(ctx, ref, op, targets...)` / `hub.RotateForOps(ctx, ref, ops, targets...)` | generate sesuai `SecretSpec` modul (fallback default), lalu seal→push | `Writer` pada target; `SecretSpecProvider` opsional pada op |
+| `secret.GeneratorForSpec(spec)` | generator locked-RAM untuk spec (raw/hex/base64url) | — |
 | `hub.Prune(ctx, ref, targets...)` | enforce `RetentionPolicy` yang dideklarasikan module target seketika (manual/cron; CLI `secret-adaptor prune`), kembalikan id versi terhapus; `targets` kosong = `ref.Adaptor`/default; versi latest selalu dilindungi dari TTL; `WithPruneInterval(d)` menjalankan ticker in-process | `Pruner` pada target |
 | `hub.Relay(ctx, from, to)` | pindah ciphertext antar vault, zero-plaintext | `Writer` pada tujuan, key sama |
 | `hub.Subscribe(ref, fn)` | langganan Event metadata-only | — |
@@ -622,6 +676,8 @@ fallback heap. Pastikan `ulimit -l` cukup atau container punya `CAP_IPC_LOCK`;
 | `ErrPrunerNotSupported` | target Prune tidak implement `Pruner` |
 | `ErrRetentionPolicyNotConfigured` | Prune dipanggil tapi tidak ada target yang mendeklarasikan `RetentionPolicy` aktif |
 | `ErrInvalidVersionOrder` | `ListVersions` melaporkan `CreatedAt` mundur (melanggar urutan terlama→terbaru) — fail-closed, tidak ada yang dihapus |
+| `ErrInvalidSecretSpec` | `SecretSpec()` malformed (bits bukan kelipatan 8 / format tak dikenal / field tidak lengkap) |
+| `ErrSecretSpecConflict` | `RotateForOps` menerima modul dengan format secret berbeda — fail-closed |
 | `ErrHubClosed` | Hub dipakai setelah `Close` |
 
 Adaptor dan op Anda bebas mengembalikan error sendiri — bungkus dengan

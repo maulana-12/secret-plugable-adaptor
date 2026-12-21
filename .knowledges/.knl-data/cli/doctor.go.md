@@ -1,6 +1,6 @@
 # cli/doctor.go
 
-- imports: 0 exact, 38 lazy (11 specifiers unresolved)
+- imports: 0 exact, 39 lazy (11 specifiers unresolved)
 - `DoctorCheckResult` (type, line 21)
 - `DoctorReport` (type, line 29)
 - `runDoctor` (function, line 34) calls 2 linked, 8 skipped (local-receiver 4, external-callee 4)

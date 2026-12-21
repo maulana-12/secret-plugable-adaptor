@@ -193,6 +193,99 @@ func TestCLIRotateFanOutAndValueFreeLogs(t *testing.T) {
 	}
 }
 
+type cliSpecOp struct {
+	name   string
+	spec   secret.SecretSpec
+	mu     sync.Mutex
+	sawLen int
+}
+
+func (o *cliSpecOp) Name() string { return o.name }
+
+func (o *cliSpecOp) SecretSpec() secret.SecretSpec { return o.spec }
+
+func (o *cliSpecOp) Run(_ context.Context, plain *secret.Buffer, _ []byte) ([]byte, error) {
+	o.mu.Lock()
+	o.sawLen = plain.Len()
+	o.mu.Unlock()
+	return []byte("ok"), nil
+}
+
+func TestCLIRotateWithModuleSecretSpec(t *testing.T) {
+	cfgPath := writeTestConfigFile(t, `{
+		"default": "primary",
+		"adaptors": {
+			"primary": { "type": "fake" }
+		}
+	}`)
+
+	primary := newCLITestVault("primary")
+	kp, err := secret.NewStaticKeyProvider("k1", testMasterBytes(20))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider: %v", err)
+	}
+	defer func() { _ = kp.Close() }()
+
+	op := &cliSpecOp{
+		name: "hmac-128",
+		spec: secret.SecretSpec{EntropyBits: 128, Format: secret.SecretFormatRaw},
+	}
+	var stdout, stderr bytes.Buffer
+	opts := Options{
+		Adaptors: map[string]AdaptorFactory{
+			"fake": func(_ context.Context, ac AdaptorConfig) (secret.Adaptor, error) {
+				return primary, nil
+			},
+		},
+		KeyProvider: func(_ context.Context, _ Config) (secret.KeyProvider, error) {
+			return kp, nil
+		},
+		OpAdaptors: func(_ context.Context, _ Config) ([]secret.OpAdaptor, error) {
+			return []secret.OpAdaptor{op}, nil
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}
+
+	code := Run(context.Background(), []string{
+		"rotate",
+		"--config", cfgPath,
+		"--ref", "svc/hmac-key",
+		"--op", "hmac-128",
+	}, opts)
+	if code != ExitOK {
+		t.Fatalf("rotate --op exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	hub, err := buildHub(context.Background(), cfg, opts)
+	if err != nil {
+		t.Fatalf("buildHub: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+	if _, err := hub.Execute(context.Background(), secret.Ref{Adaptor: "primary", Key: "svc/hmac-key"}, "hmac-128", nil); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if op.sawLen != 16 {
+		t.Fatalf("stored plaintext len = %d, want 16 (128-bit raw spec)", op.sawLen)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(context.Background(), []string{
+		"rotate",
+		"--config", cfgPath,
+		"--ref", "svc/hmac-key",
+		"--op", "ghost",
+	}, opts)
+	if code != ExitError {
+		t.Fatalf("rotate --op ghost exit code = %d, want 1", code)
+	}
+}
+
 func TestCLIRefreshRelayAndRewrap(t *testing.T) {
 	cfgPath := writeTestConfigFile(t, `{
 		"default": "src",

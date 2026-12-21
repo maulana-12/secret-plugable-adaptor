@@ -283,6 +283,20 @@ on-demand + TTL cache; adaptor tetap valid.
 type Generator func(ctx context.Context) (*Buffer, error)
 
 func DefaultGenerator() Generator // crypto/rand 32 byte -> base64url, di locked buffer
+
+// Module adaptor boleh mendeklarasikan kebutuhan bit/format lewat capability
+// opsional SecretSpecProvider (dibaca sekali saat RegisterOp; malformed =
+// ErrInvalidSecretSpec). Prioritas: Generator eksplisit > SecretSpec modul
+// (hub.RotateFor / RotateForOps; multi-modul ambil max bits, format konflik =
+// ErrSecretSpecConflict) > config rotate CLI (--op) > DefaultGenerator.
+type SecretSpec struct {
+    EntropyBits int          // kelipatan 8
+    Format      SecretFormat // raw | hex | base64url
+}
+type SecretSpecProvider interface{ SecretSpec() SecretSpec }
+func GeneratorForSpec(spec SecretSpec) (Generator, error)
+func (h *Hub) RotateFor(ctx context.Context, ref Ref, op string, targets ...string) error
+func (h *Hub) RotateForOps(ctx context.Context, ref Ref, ops []string, targets ...string) error
 ```
 
 Alur rotasi push — dipicu dari API modul (`hub.Rotate`, jalur utama) atau CLI

@@ -434,10 +434,11 @@ func buildRotateGenerator(rot RotateConfig) (secret.Generator, error) {
 }
 
 func runRotate(ctx context.Context, args []string, opts Options, stdout, stderr io.Writer, _ io.Reader) int {
-	var refRaw, targetRaw string
+	var refRaw, targetRaw, opRaw string
 	cfg, ok, code := parseConfigFlag("rotate", args, stderr, func(fs *flag.FlagSet) {
 		fs.StringVar(&refRaw, "ref", "", "secret reference (<key> or <adaptor>:<key>)")
 		fs.StringVar(&targetRaw, "target", "", "comma-separated target Writer adaptor names (optional)")
+		fs.StringVar(&opRaw, "op", "", "module adaptor (OpAdaptor) name whose declared SecretSpec drives generation")
 	})
 	if !ok {
 		return code
@@ -461,12 +462,7 @@ func runRotate(ctx context.Context, args []string, opts Options, stdout, stderr 
 		}
 	}
 
-	gen, err := buildRotateGenerator(cfg.Rotate)
-	if err != nil {
-		fmt.Fprintf(stderr, "secret-adaptor rotate: %v\n", err)
-		return ExitError
-	}
-
+	opName := strings.TrimSpace(opRaw)
 	hub, err := buildHub(ctx, cfg, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "secret-adaptor rotate: %v\n", err)
@@ -474,7 +470,16 @@ func runRotate(ctx context.Context, args []string, opts Options, stdout, stderr 
 	}
 	defer func() { _ = hub.Close() }()
 
-	if err := hub.Rotate(ctx, ref, gen, targets...); err != nil {
+	if opName != "" {
+		err = hub.RotateFor(ctx, ref, opName, targets...)
+	} else {
+		var gen secret.Generator
+		gen, err = buildRotateGenerator(cfg.Rotate)
+		if err == nil {
+			err = hub.Rotate(ctx, ref, gen, targets...)
+		}
+	}
+	if err != nil {
 		fmt.Fprintf(stderr, "rotate ref=%s status=error err=%v\n", formatCLIEventRef(ref), err)
 		return ExitError
 	}

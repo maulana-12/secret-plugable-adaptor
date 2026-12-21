@@ -79,7 +79,7 @@ mac, _ := hub.HMAC(ctx, ref, data) // BE terima hasil jadi; kunci tetap di encla
 | Fitur | Bentuknya |
 |---|---|
 | Banyak adaptor + default | `hub.Register(a)`, `hub.SetDefault("gsm")`; `Ref{Adaptor: ""}` jatuh ke default |
-| Rotasi trigger manual | API modul `hub.Rotate(ctx, ref, gen, targets...)` — jalur utama; `targets` kosong memakai `ref.Adaptor`/default, daftar eksplisit untuk fan-out; CLI opsional `secret-adaptor rotate` (wrapper tipis) untuk cron eksternal; exit-code friendly |
+| Rotasi trigger manual | API modul `hub.Rotate(ctx, ref, gen, targets...)` — jalur utama; modul bisa mendeklarasikan kebutuhan bit/format lewat capability `SecretSpecProvider` dan merotasi lewat `hub.RotateFor(ctx, ref, op, targets...)` (multi-modul: `RotateForOps`, max bits / format konflik fail-closed); `targets` kosong memakai `ref.Adaptor`/default, daftar eksplisit untuk fan-out; CLI opsional `secret-adaptor rotate` (wrapper tipis, flag `--op`) untuk cron eksternal; exit-code friendly |
 | Notifikasi rotate | `Watcher` menerjemahkan notify native jadi event hub → aplikasi menerima Event (metadata); ambil hasil terbaru via `Execute` |
 | Cache isolat | Cache ciphertext di heap (TTL+LRU, bounded; default 1024 entri / TTL 5 menit) untuk mengurangi pemanggilan vault; plaintext tidak pernah di-cache; invalidasi event-driven atau eksplisit |
 | Relay passthrough | `hub.Relay(from, to)` memindahkan ciphertext antar adaptor tanpa dekripsi — sync antar-vault, migrasi, backup: zero-plaintext |
@@ -127,7 +127,7 @@ usage. Log hanya metadata (ref, versi, status) — tanpa nilai secret.
 
 | Command | Fungsi |
 |---|---|
-| `rotate --ref ... [--target a,b]` | generate → seal → push ke `Writer` target (default/`ref.Adaptor` atau daftar eksplisit) |
+| `rotate --ref ... [--target a,b] [--op name]` | generate → seal → push ke `Writer` target (default/`ref.Adaptor` atau daftar eksplisit); `--op` memakai `SecretSpec` modul |
 | `refresh --ref ...` | paksa re-pull ciphertext dan update cache |
 | `get --ref ... [--base64] [--out file] [--allow-plaintext]` | ambil blob opaque; plaintext hanya untuk ref break-glass + flag eksplisit |
 | `relay --from ... --to ...` | pindahkan ciphertext antar adaptor tanpa dekripsi |

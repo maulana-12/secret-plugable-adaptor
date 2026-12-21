@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,30 +21,98 @@ const defaultGeneratedEntropyBytes = 32
 // that does not implement the optional Writer capability.
 var ErrWriterNotSupported = errors.New("secret: adaptor does not implement Writer")
 
-// DefaultGenerator returns a Generator that reads 32 cryptographically random
-// bytes from crypto/rand, encodes them as unpadded base64url, copies the
-// secret into a locked Buffer, and wipes temporary heap slices before return.
-func DefaultGenerator() Generator {
+// validateSecretSpec validates a module adaptor's declared SecretSpec. The
+// zero value means "undeclared" and is valid; any declared spec must be
+// explicit and well-formed (fail-closed).
+func validateSecretSpec(spec SecretSpec) error {
+	if spec.isZero() {
+		return nil
+	}
+	if spec.EntropyBits <= 0 {
+		return fmt.Errorf("%w: EntropyBits must be > 0, got %d", ErrInvalidSecretSpec, spec.EntropyBits)
+	}
+	if spec.EntropyBits%8 != 0 {
+		return fmt.Errorf("%w: EntropyBits must be a multiple of 8, got %d", ErrInvalidSecretSpec, spec.EntropyBits)
+	}
+	switch spec.Format {
+	case SecretFormatRaw, SecretFormatHex, SecretFormatBase64URL:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported format %q", ErrInvalidSecretSpec, spec.Format)
+	}
+}
+
+// secretEncodedLen returns the stored byte length for a spec's entropy. It is
+// computed in int64 because EntropyBits fits in int and hex/base64url expand
+// the raw byte count.
+func secretEncodedLen(bits int, format SecretFormat) int64 {
+	rawBytes := int64(bits) / 8
+	switch format {
+	case SecretFormatHex:
+		return rawBytes * 2
+	case SecretFormatBase64URL:
+		return (rawBytes*4 + 2) / 3
+	default:
+		return rawBytes
+	}
+}
+
+// generatorForSpec builds a validated Generator that reads the spec's entropy
+// from crypto/rand, encodes it in the requested format, places the result in
+// locked RAM, and wipes temporary heap slices.
+func generatorForSpec(spec SecretSpec) Generator {
+	entropyBytes := spec.EntropyBits / 8
+	format := spec.Format
 	return func(ctx context.Context) (*Buffer, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		raw := make([]byte, defaultGeneratedEntropyBytes)
+		raw := make([]byte, entropyBytes)
 		defer clear(raw)
 		if _, err := rand.Read(raw); err != nil {
-			return nil, fmt.Errorf("secret: default generator rand.Read: %w", err)
+			return nil, fmt.Errorf("secret: generator rand.Read: %w", err)
 		}
 
-		encoded := make([]byte, base64.RawURLEncoding.EncodedLen(len(raw)))
-		defer clear(encoded)
-		base64.RawURLEncoding.Encode(encoded, raw)
-
-		buf, err := NewBuffer(encoded)
-		if err != nil {
-			return nil, err
+		switch format {
+		case SecretFormatRaw:
+			return NewBuffer(raw)
+		case SecretFormatHex:
+			encoded := make([]byte, hex.EncodedLen(len(raw)))
+			defer clear(encoded)
+			hex.Encode(encoded, raw)
+			return NewBuffer(encoded)
+		case SecretFormatBase64URL:
+			encoded := make([]byte, base64.RawURLEncoding.EncodedLen(len(raw)))
+			defer clear(encoded)
+			base64.RawURLEncoding.Encode(encoded, raw)
+			return NewBuffer(encoded)
+		default:
+			return nil, fmt.Errorf("%w: unsupported format %q", ErrInvalidSecretSpec, format)
 		}
-		return buf, nil
 	}
+}
+
+// GeneratorForSpec returns a Generator producing entropy matching spec. The
+// zero spec is rejected: callers without a declared requirement should use
+// DefaultGenerator or pass nil to Rotate.
+func GeneratorForSpec(spec SecretSpec) (Generator, error) {
+	if spec.isZero() {
+		return nil, fmt.Errorf("%w: empty secret spec", ErrInvalidSecretSpec)
+	}
+	if err := validateSecretSpec(spec); err != nil {
+		return nil, err
+	}
+	return generatorForSpec(spec), nil
+}
+
+// DefaultGenerator returns a Generator that reads 32 cryptographically random
+// bytes from crypto/rand, encodes them as unpadded base64url, copies the
+// secret into a locked Buffer, and wipes temporary heap slices before return.
+func DefaultGenerator() Generator {
+	return generatorForSpec(SecretSpec{
+		EntropyBits: defaultGeneratedEntropyBytes * 8,
+		Format:      SecretFormatBase64URL,
+	})
 }
 
 type writeTarget struct {
@@ -153,12 +222,83 @@ func (h *Hub) sealNewPlaintext(plain *Buffer, ref Ref) ([]byte, string, error) {
 	return blob, keyID, nil
 }
 
+// resolveModuleSecretSpec combines the SecretSpecs declared by the named
+// module adaptors. Undeclared (zero) specs are skipped; when several declared
+// specs are compatible the maximum entropy requirement wins, while conflicting
+// formats fail closed with ErrSecretSpecConflict. The bool reports whether any
+// module declared a spec.
+func (h *Hub) resolveModuleSecretSpec(opNames []string) (SecretSpec, bool, error) {
+	var combined SecretSpec
+	declared := false
+	for _, name := range opNames {
+		spec, err := h.reg.opSecretSpec(name)
+		if err != nil {
+			return SecretSpec{}, false, err
+		}
+		if spec.isZero() {
+			continue
+		}
+		if !declared {
+			combined = spec
+			declared = true
+			continue
+		}
+		if spec.Format != combined.Format {
+			return SecretSpec{}, false, fmt.Errorf("%w: formats %q and %q", ErrSecretSpecConflict, combined.Format, spec.Format)
+		}
+		if spec.EntropyBits > combined.EntropyBits {
+			combined.EntropyBits = spec.EntropyBits
+		}
+	}
+	return combined, declared, nil
+}
+
+// RotateFor generates a fresh secret matching the SecretSpec declared by the
+// named module adaptor (when it implements SecretSpecProvider; otherwise the
+// Hub default is used), then seals, fans out to the target Writers, updates the
+// ciphertext cache, and emits metadata-only EventRotatePush notifications like
+// Rotate. Unknown module names fail closed with ErrOpNotFound.
+func (h *Hub) RotateFor(ctx context.Context, ref Ref, opName string, targets ...string) error {
+	return h.RotateForOps(ctx, ref, []string{opName}, targets...)
+}
+
+// RotateForOps is RotateFor resolved against several module adaptors that may
+// consume the same secret: compatible declared specs compose by taking the
+// maximum EntropyBits, and differing formats fail closed with
+// ErrSecretSpecConflict. An empty list uses the Hub default generator.
+func (h *Hub) RotateForOps(ctx context.Context, ref Ref, opNames []string, targets ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.closedErr(); err != nil {
+		return err
+	}
+	spec, declared, err := h.resolveModuleSecretSpec(opNames)
+	if err != nil {
+		return err
+	}
+	if !declared {
+		return h.rotate(ctx, ref, nil, targets...)
+	}
+	if err := validateSecretSpec(spec); err != nil {
+		return err
+	}
+	if required := secretEncodedLen(spec.EntropyBits, spec.Format); required > int64(h.cfg.maxPayload) {
+		return fmt.Errorf("secret: %s: %w: declared secret requires %d bytes > max %d", formatRef(ref), ErrPayloadTooLarge, required, h.cfg.maxPayload)
+	}
+	return h.rotate(ctx, ref, generatorForSpec(spec), targets...)
+}
+
 // Rotate generates a fresh secret value inside locked RAM via gen (defaulting to
 // DefaultGenerator when nil), seals it into an spa1 envelope bound to ref.Key
 // (unless ref has explicit break-glass Plaintext policy), fans out Writer.Put
 // to every target adaptor, updates the ciphertext cache, and emits metadata-only
 // EventRotatePush notifications to subscribers.
 func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator, targets ...string) error {
+	return h.rotate(ctx, ref, gen, targets...)
+}
+
+func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, targets ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

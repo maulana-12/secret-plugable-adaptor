@@ -1,6 +1,6 @@
 # adaptortest/fake.go
 
-- imports: 0 exact, 38 lazy (12 specifiers unresolved)
+- imports: 0 exact, 39 lazy (12 specifiers unresolved)
 - `PutRecord` (type, line 34)
 - `versionEntry` (type, line 40)
 - `FakeAdaptor` (type, line 51)

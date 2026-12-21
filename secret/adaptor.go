@@ -90,6 +90,44 @@ type Pruner interface {
 	DeleteVersion(ctx context.Context, ref Ref, version string) error
 }
 
+// SecretFormat selects how generated entropy is encoded into the stored
+// plaintext secret.
+type SecretFormat string
+
+const (
+	// SecretFormatRaw stores the random entropy bytes as-is.
+	SecretFormatRaw SecretFormat = "raw"
+	// SecretFormatHex stores the entropy hex-encoded (lowercase).
+	SecretFormatHex SecretFormat = "hex"
+	// SecretFormatBase64URL stores the entropy as unpadded base64url.
+	SecretFormatBase64URL SecretFormat = "base64url"
+)
+
+// SecretSpec is a module adaptor's declared requirement for the fresh
+// plaintext secret it consumes. The module declares the requirement; the Hub
+// generates the material (crypto/rand), locks it, seals it, and fans it out.
+// The zero value means "no declaration" and falls back to the Hub default.
+type SecretSpec struct {
+	// EntropyBits is the required random entropy in bits. It must be
+	// positive and a multiple of 8 when a spec is declared.
+	EntropyBits int
+	// Format is the encoding applied to the entropy bytes before storage.
+	Format SecretFormat
+}
+
+// isZero reports whether the spec is undeclared.
+func (s SecretSpec) isZero() bool {
+	return s.EntropyBits == 0 && s.Format == ""
+}
+
+// SecretSpecProvider is the optional capability a module adaptor (OpAdaptor)
+// implements to declare the size and format of the secret it requires.
+// SecretSpec is read once at RegisterOp; invalid declarations fail closed
+// with ErrInvalidSecretSpec.
+type SecretSpecProvider interface {
+	SecretSpec() SecretSpec
+}
+
 // OpAdaptor is the module-adaptor role: the only external party allowed
 // to see plaintext, inside the execution scope of the Hub. Backends
 // receive finished results only, never raw material.

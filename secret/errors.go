@@ -81,4 +81,13 @@ var (
 	// CreatedAt timestamps that go backwards against the oldest-first
 	// contract. The Hub fails closed without deleting anything.
 	ErrInvalidVersionOrder = errors.New("secret: version list is not ordered oldest first")
+
+	// ErrInvalidSecretSpec is returned when a module adaptor declares a
+	// malformed SecretSpec (or a Generator is requested for one).
+	ErrInvalidSecretSpec = errors.New("secret: invalid module secret spec")
+
+	// ErrSecretSpecConflict is returned when one rotation is resolved against
+	// multiple module adaptors whose declared SecretSpecs cannot be combined
+	// (different storage formats).
+	ErrSecretSpecConflict = errors.New("secret: module secret specs conflict")
 )

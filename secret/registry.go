@@ -25,6 +25,7 @@ type registry struct {
 	mu          sync.RWMutex
 	adaptors    map[string]Adaptor
 	ops         map[string]OpAdaptor
+	opSpecs     map[string]SecretSpec
 	capsets     map[string]capabilitySet
 	defaultName string
 }
@@ -33,6 +34,7 @@ func newRegistry() *registry {
 	return &registry{
 		adaptors: make(map[string]Adaptor),
 		ops:      make(map[string]OpAdaptor),
+		opSpecs:  make(map[string]SecretSpec),
 		capsets:  make(map[string]capabilitySet),
 	}
 }
@@ -58,16 +60,38 @@ func (r *registry) register(a Adaptor) error {
 	return nil
 }
 
-// registerOp stores an operation adaptor. Duplicate names are rejected.
+// registerOp stores an operation adaptor and, when it implements
+// SecretSpecProvider, captures and validates its declared SecretSpec once.
+// Duplicate names are rejected.
 func (r *registry) registerOp(o OpAdaptor) error {
 	name := o.Name()
+	var spec SecretSpec
+	if p, ok := o.(SecretSpecProvider); ok {
+		spec = p.SecretSpec()
+		if err := validateSecretSpec(spec); err != nil {
+			return fmt.Errorf("secret: op %q secret spec: %w", name, err)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.ops[name]; exists {
 		return ErrDuplicateOp
 	}
 	r.ops[name] = o
+	r.opSpecs[name] = spec
 	return nil
+}
+
+// opSecretSpec returns the SecretSpec declared by a registered operation
+// adaptor (zero when it does not implement SecretSpecProvider). Unknown names
+// fail closed with ErrOpNotFound.
+func (r *registry) opSecretSpec(name string) (SecretSpec, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.ops[name]; !ok {
+		return SecretSpec{}, ErrOpNotFound
+	}
+	return r.opSpecs[name], nil
 }
 
 // setDefault marks a registered adaptor as the default used when
