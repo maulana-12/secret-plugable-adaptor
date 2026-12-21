@@ -1,18 +1,31 @@
 {
   "skills": {
     "api-contracts-and-integrations": {
-      "managedBy": "mcp-studio-profile",
-      "source": "https://github.com/rachmanzz/skills",
+      "commit": "ff9bf9ebd92604bbbcb9b94f8eaae972fff9b232",
+      "computedHash": "a4ad75dcad009fca33c72434930af82f08b359708e9ebcf9068a60468d709bd8",
+      "skillPath": "skills/api-contracts-and-integrations/SKILL.md",
+      "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "application-security-and-isolation": {
-      "managedBy": "mcp-studio-profile",
-      "source": "https://github.com/rachmanzz/skills",
+      "commit": "ff9bf9ebd92604bbbcb9b94f8eaae972fff9b232",
+      "computedHash": "41964290b9904acbc701ccb4742bb2c85da23baa140e7e41f01430ae185dee3a",
+      "skillPath": "skills/application-security-and-isolation/SKILL.md",
+      "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "architecture-and-config-hygiene": {
-      "managedBy": "mcp-studio-profile",
-      "source": "https://github.com/rachmanzz/skills",
+      "commit": "a9a04cdacfc4b3a0ab199c5aa8e3a1978e2de065",
+      "computedHash": "4db451f797d3f303229e3379b13cdb09407de1202a91480e98ff637d776750e0",
+      "skillPath": "skills/architecture-and-config-hygiene/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "commit-parity-push-gate": {
+      "commit": "ff9bf9ebd92604bbbcb9b94f8eaae972fff9b232",
+      "computedHash": "935056e55915b4c76b94928db1b89d346dbe1625d347bcbec69ebce0c750c0fb",
+      "skillPath": "skills/commit-parity-push-gate/SKILL.md",
+      "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "decision-history": {
@@ -23,13 +36,24 @@
       "sourceType": "github"
     },
     "evidence-led-concurrency-and-delivery": {
-      "managedBy": "mcp-studio-profile",
-      "source": "https://github.com/rachmanzz/skills",
+      "commit": "a9a04cdacfc4b3a0ab199c5aa8e3a1978e2de065",
+      "computedHash": "fef8277dd0f2be3384932e4ca27d9974726e9cc34224d2dea9db51dccaf4f802",
+      "skillPath": "skills/evidence-led-concurrency-and-delivery/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "regex-last-resort-gate": {
+      "commit": "ff9bf9ebd92604bbbcb9b94f8eaae972fff9b232",
+      "computedHash": "f0375655933278ab780e3bdc42ae9f26bab11cdd0251b7c238c672ca637f7ce3",
+      "skillPath": "skills/regex-last-resort-gate/SKILL.md",
+      "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "resilience-and-error-handling": {
-      "managedBy": "mcp-studio-profile",
-      "source": "https://github.com/rachmanzz/skills",
+      "commit": "a9a04cdacfc4b3a0ab199c5aa8e3a1978e2de065",
+      "computedHash": "145db31e626acbec1bb8b25ab54dfdcf65fe13a0d0832437338e969c660c5d80",
+      "skillPath": "skills/resilience-and-error-handling/SKILL.md",
+      "source": "rachmanzz/skills",
       "sourceType": "github"
     }
   },
