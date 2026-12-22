@@ -233,7 +233,24 @@ func parseConfigFlag(subcmd string, args []string, stderr io.Writer, define func
 		fmt.Fprintf(stderr, "secret-adaptor %s: %v\n", subcmd, err)
 		return Config{}, false, ExitError
 	}
+	if err := applyMemoryMode(subcmd, cfg, stderr); err != nil {
+		return Config{}, false, ExitError
+	}
 	return cfg, true, ExitOK
+}
+
+// applyMemoryMode enables best-effort darwin memory semantics when the config
+// requests it. It must run before the subcommand allocates any secret Buffer;
+// enabling is idempotent and rejected on non-darwin platforms.
+func applyMemoryMode(subcmd string, cfg Config, stderr io.Writer) error {
+	if !cfg.BestEffortDarwinOnly {
+		return nil
+	}
+	if err := secret.EnableBestEffortDarwinOnly(); err != nil {
+		fmt.Fprintf(stderr, "secret-adaptor %s: best_effort_darwin_only: %v\n", subcmd, err)
+		return err
+	}
+	return nil
 }
 
 func runRegisteredSubcommand(
@@ -278,6 +295,9 @@ func runRegisteredSubcommand(
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "secret-adaptor %s: %v\n", subcmd, err)
+		return ExitError
+	}
+	if err := applyMemoryMode(subcmd, cfg, stderr); err != nil {
 		return ExitError
 	}
 	app := &AppContext{

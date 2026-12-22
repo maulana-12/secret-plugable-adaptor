@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maulana-12/secret-plugable-adaptor/internal/capacity"
+	"github.com/maulana-12/secret-plugable-adaptor/internal/locked"
 )
 
 // SpotRequest describes a locked-RAM capacity claim for one unit of
@@ -116,6 +117,18 @@ func (p *spotPool) close() {
 	})
 }
 
+// staticCapacityStats backs the spot admission monitor in best-effort darwin
+// testing mode, where procfs MemAvailable/loadavg are unavailable.
+func staticCapacityStats(ctx context.Context) (capacity.Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return capacity.Stats{}, err
+	}
+	return capacity.Stats{
+		MemAvailableBytes: capacity.DefaultFallbackMemAvailableBytes,
+		NumCPU:            runtime.NumCPU(),
+	}, nil
+}
+
 // spotPoolFor returns (and lazily builds) the hub's spot pool.
 func (h *Hub) spotPoolFor() (*spotPool, error) {
 	if existing, ok := hubSpotPools.Load(h); ok {
@@ -127,7 +140,14 @@ func (h *Hub) spotPoolFor() (*spotPool, error) {
 		})
 		return pool, nil
 	}
-	monitor, err := capacity.NewMonitor(capacity.MonitorConfig{})
+	monitorCfg := capacity.MonitorConfig{}
+	if locked.BestEffortEnabled() {
+		// Best-effort darwin testing mode: procfs MemAvailable does not exist
+		// on macOS, so admission runs against a fixed ceiling instead of
+		// failing closed on every claim.
+		monitorCfg.Provider = capacity.FuncProvider(staticCapacityStats)
+	}
+	monitor, err := capacity.NewMonitor(monitorCfg)
 	if err != nil {
 		return nil, fmt.Errorf("secret: spot monitor: %w", err)
 	}

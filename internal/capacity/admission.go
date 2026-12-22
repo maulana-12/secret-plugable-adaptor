@@ -18,6 +18,11 @@ const (
 	DefaultAgingThreshold = 500 * time.Millisecond
 	// defaultWaitSampleWindow is the sliding window size used to calculate p50/p99 wait latency metrics.
 	defaultWaitSampleWindow = 256
+	// DefaultFallbackMemAvailableBytes is the static MemAvailable value used by
+	// the best-effort darwin testing fallback provider, which replaces procfs
+	// stats unavailable on macOS. A nonzero ceiling keeps spot admission
+	// functional during testing; production Linux never uses it.
+	DefaultFallbackMemAvailableBytes uint64 = 64 << 20
 )
 
 var (

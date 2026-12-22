@@ -14,7 +14,10 @@ var (
 	ErrBufferDestroyed = errors.New("locked: buffer already destroyed")
 
 	// ErrMlockFailed is returned when anonymous mmap, mlock, guard mprotect,
-	// or MADV_DONTDUMP cannot be guaranteed. Fail-closed: never falls back to heap.
+	// or MADV_DONTDUMP cannot be guaranteed. Fail-closed: never falls back to
+	// heap. The only exception is the explicit best-effort darwin testing mode
+	// (SetBestEffortDarwinOnly), which tolerates mlock/madvise/guard failures
+	// on darwin so the library can run there for testing.
 	ErrMlockFailed = errors.New("locked: mlock failed")
 
 	// ErrInvalidSize is returned when New is called with a negative byte size.
@@ -47,6 +50,10 @@ type Buffer struct {
 	frontCanary []byte
 	rearCanary  []byte
 	destroyed   bool
+	// lockedRegion records whether sysMlock succeeded for this buffer. In
+	// best-effort darwin mode a tolerated mlock failure leaves it false, so
+	// Destroy skips the unlock instead of reporting a spurious error.
+	lockedRegion bool
 }
 
 // New allocates size bytes inside mlock'd RAM guarded by PROT_NONE pages before
@@ -76,27 +83,40 @@ func New(size int) (*Buffer, error) {
 	dataRegion := raw[pageSize : pageSize+dataRegionLen]
 	rearGuard := raw[pageSize+dataRegionLen:]
 
+	// Best-effort darwin testing mode tolerates mlock, guard mprotect, and
+	// MADV_DONTDUMP failures (unavailable or restricted on macOS); allocation
+	// itself (mmap/munmap) must still succeed. Default mode stays fail-closed.
+	lockedRegion := true
 	if err := lockDataRegion(dataRegion); err != nil {
-		_ = sysMunmap(raw)
-		return nil, fmt.Errorf("%w: %w", ErrMlockFailed, err)
+		if !BestEffortEnabled() {
+			_ = sysMunmap(raw)
+			return nil, fmt.Errorf("%w: %w", ErrMlockFailed, err)
+		}
+		lockedRegion = false
 	}
 
 	if err := sysProtectNone(frontGuard); err != nil {
-		_ = sysMunlock(dataRegion)
-		_ = sysMunmap(raw)
-		return nil, fmt.Errorf("%w: front guard mprotect: %w", ErrMlockFailed, err)
+		if !BestEffortEnabled() {
+			_ = sysMunlock(dataRegion)
+			_ = sysMunmap(raw)
+			return nil, fmt.Errorf("%w: front guard mprotect: %w", ErrMlockFailed, err)
+		}
 	}
 
 	if err := sysProtectNone(rearGuard); err != nil {
-		_ = sysMunlock(dataRegion)
-		_ = sysMunmap(raw)
-		return nil, fmt.Errorf("%w: rear guard mprotect: %w", ErrMlockFailed, err)
+		if !BestEffortEnabled() {
+			_ = sysMunlock(dataRegion)
+			_ = sysMunmap(raw)
+			return nil, fmt.Errorf("%w: rear guard mprotect: %w", ErrMlockFailed, err)
+		}
 	}
 
 	if err := sysDontDump(dataRegion); err != nil {
-		_ = sysMunlock(dataRegion)
-		_ = sysMunmap(raw)
-		return nil, fmt.Errorf("%w: madvise MADV_DONTDUMP: %w", ErrMlockFailed, err)
+		if !BestEffortEnabled() {
+			_ = sysMunlock(dataRegion)
+			_ = sysMunmap(raw)
+			return nil, fmt.Errorf("%w: madvise MADV_DONTDUMP: %w", ErrMlockFailed, err)
+		}
 	}
 
 	frontCanary := newCanary()
@@ -105,13 +125,15 @@ func New(size int) (*Buffer, error) {
 	copy(dataRegion[canarySize+size:canarySize+size+canarySize], rearCanary)
 
 	b := &Buffer{
-		raw:         raw,
-		data:        dataRegion,
-		size:        size,
-		frontCanary: frontCanary,
-		rearCanary:  rearCanary,
+		raw:          raw,
+		data:         dataRegion,
+		size:         size,
+		frontCanary:  frontCanary,
+		rearCanary:   rearCanary,
+		lockedRegion: lockedRegion,
 	}
 	runtime.SetFinalizer(b, (*Buffer).finalize)
+	allocated.Store(true)
 	return b, nil
 }
 
@@ -200,7 +222,10 @@ func (b *Buffer) Destroy() error {
 	wipe(b.frontCanary)
 	wipe(b.rearCanary)
 
-	unlockErr := sysMunlock(b.data)
+	var unlockErr error
+	if b.lockedRegion {
+		unlockErr = sysMunlock(b.data)
+	}
 	unmapErr := sysMunmap(b.raw)
 
 	b.destroyed = true

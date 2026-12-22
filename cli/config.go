@@ -260,9 +260,14 @@ type Config struct {
 	RefTransitions     map[string]TransitionRule `json:"ref_transitions,omitempty"`
 	PlaintextRefs      []string                  `json:"plaintext_refs,omitempty"`
 	MaxLockedBytes     int64                     `json:"max_locked_bytes,omitempty"`
-	CacheTTL           Duration                  `json:"cache_ttl,omitempty"`
-	CacheMaxEntries    int                       `json:"cache_max_entries,omitempty"`
-	Adaptors           map[string]AdaptorConfig  `json:"adaptors,omitempty"`
+	// BestEffortDarwinOnly enables best-effort locked-memory semantics for
+	// darwin testing (mlock/MADV_DONTDUMP not guaranteed). Explicit config
+	// only — config loading never reads environment variables. Rejected on
+	// non-darwin platforms at apply time.
+	BestEffortDarwinOnly bool                     `json:"best_effort_darwin_only,omitempty"`
+	CacheTTL             Duration                 `json:"cache_ttl,omitempty"`
+	CacheMaxEntries      int                      `json:"cache_max_entries,omitempty"`
+	Adaptors             map[string]AdaptorConfig `json:"adaptors,omitempty"`
 }
 
 // LoadConfig reads and parses a JSON configuration file from disk without reading os.Getenv.

@@ -101,6 +101,8 @@ func evaluateDoctor(ctx context.Context, cfg Config, opts Options, probeRefRaw s
 	} else {
 		if destroyErr := probeBuf.Destroy(); destroyErr != nil {
 			add("mlock_probe", "fail", fmt.Sprintf("locked buffer destroy failed: %v", destroyErr))
+		} else if secret.BestEffortDarwinOnlyEnabled() {
+			add("mlock_probe", "warn", "best-effort darwin mode: allocation works but mlock and MADV_DONTDUMP are NOT guaranteed (testing only)")
 		} else {
 			add("mlock_probe", "ok", "mmap+mlock+guard+wipe verified")
 		}
