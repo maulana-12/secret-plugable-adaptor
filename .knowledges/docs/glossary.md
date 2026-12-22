@@ -23,6 +23,7 @@ detail-plan; decision history untuk keputusan di baliknya.
 | **Transition period** | Window dual-read saat rotasi kunci. Policy per kelas: `immediate` (hard cut) atau `duration T`; precedence ref > adaptor > global. |
 | **`KeyProvider`** | Kontrak sumber kunci envelope — milik integrator (keyfile/KMS mereka). Hub tidak pernah membaca env. |
 | **Locked buffer** | Alokasi via `mmap+mlock` di luar heap Go: guard pages, canary, `MADV_DONTDUMP`, wipe anti-optimisasi. Fail-closed saat mlock gagal. |
+| **`BestEffortDarwinOnly`** | Escape hatch testing di macOS: `secret.EnableBestEffortDarwinOnly()` (config CLI `best_effort_darwin_only`) menoleransi kegagalan mlock/guard/madvise; hanya darwin, eksplisit (tanpa env), harus sebelum alokasi pertama; secret bisa masuk swap/core dump. Default tetap fail-closed. |
 | **Fail-closed** | Kegagalan mekanisme keamanan menghasilkan error (bukan fallback diam-diam): mlock gagal, budget RAM penuh, AAD mismatch. |
 | **Ref** | Alamat secret: `{Adaptor, Key, Version}`; `Adaptor` kosong = default adaptor. |
 | **Conformance kit** | `adaptortest` — test suite untuk memverifikasi adaptor pihak ketiga terhadap kontrak, tanpa kredensial produksi. |

@@ -168,6 +168,21 @@ Catatan: kegagalan `mlock` di bawah worker paralel adalah kondisi lingkungan
 (fail-closed by design) — fuzz target men-skip input tersebut, bukan
 menganggapnya kegagalan kripto.
 
+## Best-effort darwin testing mode (escape hatch eksplisit)
+
+`secret.EnableBestEffortDarwinOnly()` (config CLI: `best_effort_darwin_only`)
+memungkinkan binary berjalan di macOS untuk testing dengan menoleransi
+kegagalan `mlock`, guard `mprotect`, dan `MADV_DONTDUMP` (macOS tidak punya
+padanan madvise tersebut). Batasan yang tetap berlaku:
+
+- Hanya darwin: pemanggilan di platform lain ditolak (`ErrBestEffortDarwinUnsupported`).
+- Harus sebelum alokasi `Buffer` pertama (`ErrModeAfterAllocation`); mode
+  proses-wide dan immutable setelah ada locked memory.
+- Eksplisit via config/API — tidak pernah dibaca dari environment.
+- Konsekuensi yang diterima: secret bisa masuk swap dan core dump.
+- Default `MemoryHardened` tidak berubah; `doctor` melaporkan
+  `mlock_probe` sebagai `warn`, bukan `ok`, saat mode ini aktif.
+
 ## Batas review
 
 Review ini statis + berbasis test suite, bukan penetration test dan bukan

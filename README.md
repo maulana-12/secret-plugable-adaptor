@@ -194,9 +194,14 @@ Desain lengkap ada di knowledge base (buka dengan `knl-view`):
   non-moving), melainkan pertumbuhan stack, spill register saat preemption,
   dan operasi pemakai (`string(plain)`, `append`, marshal) yang membuat
   salinan heap. Salinan paling berbahaya (heap → swap) ditiadakan dengan
-  alokasi di luar heap; eksekusi op di enclave (scope + wipe) + finalizer
+  `mmap+mlock` di luar heap; eksekusi op di enclave (scope + wipe) + finalizer
   memperkecil sisa jendela —
   ini batas sistem, bukan jaminan absolut (PRD §8).
+  **Pengecualian eksplisit: mode testing darwin**
+  (`best_effort_darwin_only` di config CLI / `secret.EnableBestEffortDarwinOnly()`)
+  — hanya aktif di macOS, harus di-set sebelum alokasi pertama, dan
+  menoleransi kegagalan `mlock`/guard/madvise (secret bisa masuk swap/core
+  dump). Bukan untuk produksi; platform lain tetap fail-closed.
 - `mlock` dibatasi `ulimit -l` / butuh `CAP_IPC_LOCK` di container —
   `secret-adaptor doctor` memverifikasinya; gagal mlock = fail-closed.
 - Nilai di backend adalah ciphertext envelope: tidak terbaca dari console
