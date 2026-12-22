@@ -10,7 +10,7 @@ secret hidup di memori terkunci (locked RAM) dan dienkripsi/dekripsi di dalam
 wilayah memori yang diisolasi.
 
 > Status saat ini: **v1 terimplementasi** (rilis terakhir:
-> [`v0.1.5`](https://github.com/maulana-12/secret-plugable-adaptor/releases/tag/v0.1.5))
+> [`v0.1.6`](https://github.com/maulana-12/secret-plugable-adaptor/releases/tag/v0.1.6))
 > — core, locked-RAM enclave, CLI kit,
 > dan suite milestone M1–M6 sudah ada; `go test -race ./...` hijau dan CI
 > meng-enforce aturan bebas-SDK pada setiap push. Target timing NFR diukur
