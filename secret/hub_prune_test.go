@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,29 +12,27 @@ import (
 	"time"
 )
 
-// retentionVault is an in-memory versioned backend implementing the Pruner
-// capability so tests can observe Hub-enforced deletion. Versions are named
-// v1, v2, ... in insertion order (oldest first), matching the Pruner list
-// contract. reportZeroTime simulates backends that do not expose creation
-// times.
+type retentionEntry struct {
+	version   string
+	createdAt time.Time
+	payload   []byte
+}
+
+// retentionVault is an in-memory vault implementing Adaptor + VersionStore
+// (lifecycle policies live exclusively on module adaptors).
 type retentionVault struct {
 	name           string
 	mu             sync.Mutex
 	keys           map[string][]retentionEntry
 	seq            int
 	reportZeroTime bool
-	policy         RetentionPolicy
 
 	listErr   error
 	deleteErr error
 	listCalls int
+	putCalls  int
+	rotCalls  int
 	deletes   []string
-}
-
-type retentionEntry struct {
-	version   string
-	createdAt time.Time
-	payload   []byte
 }
 
 func newRetentionVault(name string) *retentionVault {
@@ -42,26 +41,10 @@ func newRetentionVault(name string) *retentionVault {
 
 func (r *retentionVault) Name() string { return r.name }
 
-// setRetentionPolicy configures the module-declared policy before Register.
-func (r *retentionVault) setRetentionPolicy(policy RetentionPolicy) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.policy = policy
-}
-
-// RetentionPolicy implements Pruner, declaring this module's retention policy.
-func (r *retentionVault) RetentionPolicy() RetentionPolicy {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.policy
-}
-
-// seed stores a payload under key as an explicit or auto-generated version.
 func (r *retentionVault) seed(key, version string, payload []byte) string {
 	return r.seedAt(key, version, time.Now().UTC(), payload)
 }
 
-// seedAt stores a payload under key with an explicit creation time.
 func (r *retentionVault) seedAt(key, version string, createdAt time.Time, payload []byte) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -82,7 +65,7 @@ func (r *retentionVault) Get(_ context.Context, ref Ref) ([]byte, error) {
 	defer r.mu.Unlock()
 	entries := r.keys[ref.Key]
 	if len(entries) == 0 {
-		return nil, errors.New("retentionvault: unknown key")
+		return nil, fmt.Errorf("%w: retentionvault: unknown key", ErrSecretNotFound)
 	}
 	if ref.Version == "" {
 		return bytes.Clone(entries[len(entries)-1].payload), nil
@@ -95,40 +78,43 @@ func (r *retentionVault) Get(_ context.Context, ref Ref) ([]byte, error) {
 	return nil, errors.New("retentionvault: unknown version")
 }
 
-func (r *retentionVault) Put(_ context.Context, ref Ref, value *Buffer) error {
+func (r *retentionVault) appendLocked(key, explicitVer string, value *Buffer) (string, error) {
 	if value == nil || value.IsDestroyed() {
-		return ErrBufferDestroyed
+		return "", ErrBufferDestroyed
 	}
 	var payload []byte
 	if err := value.Reveal(func(raw []byte) error {
 		payload = bytes.Clone(raw)
 		return nil
 	}); err != nil {
-		return err
+		return "", err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	version := ref.Version
-	if version == "" {
+	ver := explicitVer
+	if ver == "" {
 		r.seq++
-		version = "v" + strconv.Itoa(r.seq)
+		ver = "v" + strconv.Itoa(r.seq)
 	}
-	r.keys[ref.Key] = append(r.keys[ref.Key], retentionEntry{
-		version:   version,
+	r.keys[key] = append(r.keys[key], retentionEntry{
+		version:   ver,
 		createdAt: time.Now().UTC(),
 		payload:   payload,
 	})
-	return nil
+	return ver, nil
 }
 
-func (r *retentionVault) Version(_ context.Context, ref Ref) (string, error) {
+func (r *retentionVault) Put(_ context.Context, ref Ref, value *Buffer) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entries := r.keys[ref.Key]
-	if len(entries) == 0 {
-		return "", errors.New("retentionvault: unknown key")
-	}
-	return entries[len(entries)-1].version, nil
+	r.putCalls++
+	_, err := r.appendLocked(ref.Key, ref.Version, value)
+	return err
+}
+
+func (r *retentionVault) Rotate(_ context.Context, ref Ref, value *Buffer) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rotCalls++
+	return r.appendLocked(ref.Key, "", value)
 }
 
 func (r *retentionVault) ListVersions(_ context.Context, ref Ref) ([]VersionInfo, error) {
@@ -140,7 +126,7 @@ func (r *retentionVault) ListVersions(_ context.Context, ref Ref) ([]VersionInfo
 	}
 	entries := r.keys[ref.Key]
 	if len(entries) == 0 {
-		return nil, errors.New("retentionvault: unknown key")
+		return nil, fmt.Errorf("%w: retentionvault: unknown key", ErrSecretNotFound)
 	}
 	out := make([]VersionInfo, 0, len(entries))
 	for _, e := range entries {
@@ -170,19 +156,6 @@ func (r *retentionVault) DeleteVersion(_ context.Context, ref Ref, version strin
 	return errors.New("retentionvault: unknown version")
 }
 
-// bareWriter is a Writer-only adaptor without the Pruner capability.
-type bareWriter struct {
-	name string
-}
-
-func (b *bareWriter) Name() string { return b.name }
-
-func (b *bareWriter) Get(_ context.Context, _ Ref) ([]byte, error) {
-	return nil, errors.New("barewriter: read-only stub")
-}
-
-func (b *bareWriter) Put(_ context.Context, _ Ref, _ *Buffer) error { return nil }
-
 func (r *retentionVault) versionCount(key string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -195,7 +168,7 @@ func (r *retentionVault) listCount() int {
 	return r.listCalls
 }
 
-func TestRotateEnforcesMaxVersions(t *testing.T) {
+func TestRotateNotifyInitialPutAndExpiredRotate(t *testing.T) {
 	master := newTestMaster(t)
 	hub, err := newTestHub(t, master)
 	if err != nil {
@@ -204,593 +177,152 @@ func TestRotateEnforcesMaxVersions(t *testing.T) {
 	defer func() { _ = hub.Close() }()
 
 	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 2})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Adaptor: "rv", Key: "db/password"}
+	mod := &fakeOp{
+		name:      "db-mod",
+		ref:       ref,
+		spec:      SecretSpec{EntropyBits: 128, Format: SecretFormatRaw},
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: time.Hour, GraceTTL: 30 * time.Minute},
 	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
+	if _, err := hub.RegisterOp(mod); err != nil {
+		t.Fatalf("RegisterOp: %v", err)
 	}
 
-	ref := Ref{Key: "db/password"}
-	for i := 0; i < 3; i++ {
-		if err := hub.Rotate(context.Background(), ref, nil); err != nil {
-			t.Fatalf("Rotate %d: %v", i+1, err)
+	if err := hub.RotateNotify(context.Background()); err != nil {
+		t.Fatalf("RotateNotify initial: %v", err)
+	}
+	if rv.putCalls != 1 || rv.rotCalls != 0 {
+		t.Fatalf("initial RotateNotify: put=%d rot=%d, want 1/0", rv.putCalls, rv.rotCalls)
+	}
+
+	if err := hub.RotateNotify(context.Background()); err != nil {
+		t.Fatalf("RotateNotify fresh: %v", err)
+	}
+	if rv.rotCalls != 0 {
+		t.Fatalf("fresh version should not rotate, rot=%d", rv.rotCalls)
+	}
+
+	rv.mu.Lock()
+	rv.keys[ref.Key][0].createdAt = time.Now().UTC().Add(-2 * time.Hour)
+	rv.mu.Unlock()
+	if err := hub.RotateNotify(context.Background()); err != nil {
+		t.Fatalf("RotateNotify expired: %v", err)
+	}
+	if rv.rotCalls != 1 {
+		t.Fatalf("expired version should call Rotate once, got %d", rv.rotCalls)
+	}
+}
+
+func TestRotateNotifyFailsClosedOnErrorsAndUnknownAge(t *testing.T) {
+	master := newTestMaster(t)
+
+	// Case 1: vault lacks VersionStore while module declares TTL > 0.
+	hub1, _ := newTestHub(t, master)
+	defer func() { _ = hub1.Close() }()
+	_ = hub1.Register(&fakeVault{name: "novs"})
+	_, _ = hub1.RegisterOp(&fakeOp{
+		name:      "ttl-mod",
+		ref:       Ref{Adaptor: "novs", Key: "k"},
+		lifecycle: LifecyclePolicy{MaxKeep: 1, TTL: time.Hour},
+	})
+	if err := hub1.RotateNotify(context.Background()); !errors.Is(err, ErrVersionStoreNotSupported) {
+		t.Fatalf("want ErrVersionStoreNotSupported, got %v", err)
+	}
+
+	// Case 2: vault reports zero CreatedAt while module declares TTL > 0.
+	hub2, _ := newTestHub(t, master)
+	defer func() { _ = hub2.Close() }()
+	rv := newRetentionVault("rv")
+	rv.reportZeroTime = true
+	rv.seed("k", "v1", sealForTest(t, Ref{Adaptor: "rv", Key: "k"}, master, "sec"))
+	_ = hub2.Register(rv)
+	_, _ = hub2.RegisterOp(&fakeOp{
+		name:      "ttl-mod",
+		ref:       Ref{Adaptor: "rv", Key: "k"},
+		lifecycle: LifecyclePolicy{MaxKeep: 1, TTL: time.Hour},
+	})
+	if err := hub2.RotateNotify(context.Background()); !errors.Is(err, ErrUnknownVersionAge) {
+		t.Fatalf("want ErrUnknownVersionAge, got %v", err)
+	}
+
+	// Case 3 (P0-1 regression): non-ErrSecretNotFound ListVersions error must
+	// fail closed without calling Put.
+	hub3, _ := newTestHub(t, master)
+	defer func() { _ = hub3.Close() }()
+	rvOutage := newRetentionVault("rv")
+	outageErr := errors.New("backend 503 unavailable")
+	rvOutage.listErr = outageErr
+	_ = hub3.Register(rvOutage)
+	_, _ = hub3.RegisterOp(&fakeOp{
+		name:      "ttl-mod",
+		ref:       Ref{Adaptor: "rv", Key: "k"},
+		lifecycle: LifecyclePolicy{MaxKeep: 1, TTL: time.Hour},
+	})
+	if err := hub3.RotateNotify(context.Background()); !errors.Is(err, outageErr) {
+		t.Fatalf("want outage error from RotateNotify, got %v", err)
+	}
+	if rvOutage.putCalls != 0 || rvOutage.rotCalls != 0 {
+		t.Fatalf("RotateNotify must not write on transient ListVersions failure: put=%d rot=%d", rvOutage.putCalls, rvOutage.rotCalls)
+	}
+}
+
+func TestRotateForEnforcesMaxKeepAndReportsRetentionFailure(t *testing.T) {
+	master := newTestMaster(t)
+	ring := NewRingAuditLogger(32)
+	hub, err := newTestHub(t, master, WithAuditLogger(ring))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Adaptor: "rv", Key: "db/password"}
+	_, err = hub.RegisterOp(&fakeOp{
+		name:      "db",
+		ref:       ref,
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: 0, GraceTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatalf("RegisterOp: %v", err)
+	}
+
+	for i := range 3 {
+		if err := hub.RotateFor(context.Background(), "db"); err != nil {
+			t.Fatalf("RotateFor %d: %v", i+1, err)
 		}
 	}
-
-	// Three rotations under a keep-2 policy: only the newest two survive,
-	// the oldest (transition) version is deleted first.
 	if got := rv.versionCount(ref.Key); got != 2 {
 		t.Fatalf("backend holds %d versions, want 2", got)
 	}
 	if len(rv.deletes) != 1 || rv.deletes[0] != "v1" {
-		t.Fatalf("deleted versions = %v, want [v1]", rv.deletes)
+		t.Fatalf("deleted = %v, want [v1]", rv.deletes)
 	}
-
-	// The latest value remains readable on the backend after pruning.
 	if _, err := rv.Get(context.Background(), ref); err != nil {
-		t.Fatalf("latest value unreadable after pruning: %v", err)
+		t.Fatalf("latest unreadable after prune: %v", err)
 	}
-}
-
-func TestRotateWithoutPolicyNeverDeletes(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	for i := 0; i < 3; i++ {
-		if err := hub.Rotate(context.Background(), ref, nil); err != nil {
-			t.Fatalf("Rotate %d: %v", i+1, err)
+	foundPruneAudit := false
+	for _, ev := range ring.Events() {
+		if ev.Action == AuditActionPrune && ev.Outcome == AuditOutcomeSuccess && ev.Version == "v1" {
+			foundPruneAudit = true
 		}
 	}
-	if got := rv.versionCount(ref.Key); got != 3 {
-		t.Fatalf("backend holds %d versions without a policy, want 3", got)
+	if !foundPruneAudit {
+		t.Fatalf("expected AuditActionPrune success audit for v1, got %+v", ring.Events())
 	}
-	if len(rv.deletes) != 0 {
-		t.Fatalf("versions deleted without a policy: %v", rv.deletes)
-	}
-}
 
-func TestRotateRetentionFailureIsReported(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 2})
+	// Failure to delete stale version is reported while keeping latest readable.
 	rv.deleteErr = errors.New("backend refuses deletion")
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	var rotateErr error
-	for i := 0; i < 3; i++ {
-		// Retention only triggers once the backend holds more versions
-		// than the policy keeps: the third rotation is the first delete.
-		rotateErr = hub.Rotate(context.Background(), ref, nil)
-	}
-	if rotateErr == nil {
-		t.Fatal("Rotate must report a retention failure")
-	}
-	if !strings.Contains(rotateErr.Error(), "retention") {
-		t.Fatalf("error %q does not identify the retention failure", rotateErr)
-	}
-	// The new version is committed regardless; nothing was deleted.
-	if got := rv.versionCount(ref.Key); got != 3 {
-		t.Fatalf("backend holds %d versions, want 3 (no deletion attempted)", got)
+	if err := hub.RotateFor(context.Background(), "db"); err == nil || !strings.Contains(err.Error(), "retention") {
+		t.Fatalf("expected retention error, got %v", err)
 	}
 	if _, err := rv.Get(context.Background(), ref); err != nil {
-		t.Fatalf("latest value unreadable after failed pruning: %v", err)
-	}
-}
-
-func TestPruneValidatesPolicyAndCapability(t *testing.T) {
-	master := newTestMaster(t)
-
-	// No active policy declared: deletion must not even be attempted.
-	noPolicy, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = noPolicy.Close() }()
-	rv := newRetentionVault("rv")
-	if err := noPolicy.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := noPolicy.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-	deleted, err := noPolicy.Prune(context.Background(), Ref{Key: "db/password"})
-	if !errors.Is(err, ErrRetentionPolicyNotConfigured) {
-		t.Fatalf("Prune without policy err = %v, want ErrRetentionPolicyNotConfigured", err)
-	}
-	if deleted != nil {
-		t.Fatalf("Prune without policy deleted %v", deleted)
-	}
-
-	// Policy configured but the target lacks the Pruner capability.
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-	if err := hub.Register(&bareWriter{name: "bare"}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if _, err := hub.Prune(context.Background(), Ref{Adaptor: "bare", Key: "db/password"}); !errors.Is(err, ErrPrunerNotSupported) {
-		t.Fatalf("Prune on non-pruner target err = %v, want ErrPrunerNotSupported", err)
-	}
-
-	// Unknown target names fail like Rotate targets do.
-	if _, err := hub.Prune(context.Background(), Ref{Key: "db/password"}, "ghost"); !errors.Is(err, ErrAdaptorNotFound) {
-		t.Fatalf("Prune with unknown target err = %v, want ErrAdaptorNotFound", err)
-	}
-
-	// Empty ref.Key is rejected before any backend call.
-	if _, err := hub.Prune(context.Background(), Ref{Key: "  "}); err == nil {
-		t.Fatal("Prune with an empty ref.Key must fail")
-	}
-
-	// A TTL-only module policy is a valid configuration too.
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: time.Hour})
-	ttlHub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New TTL hub: %v", err)
-	}
-	defer func() { _ = ttlHub.Close() }()
-	if err := ttlHub.Register(rv); err != nil {
-		t.Fatalf("Register on TTL hub: %v", err)
-	}
-	if err := ttlHub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault on TTL hub: %v", err)
-	}
-	rv.seed("db/password", "v1", []byte("seeded"))
-	if _, err := ttlHub.Prune(context.Background(), Ref{Key: "db/password"}); err != nil {
-		t.Fatalf("Prune with TTL-only policy: %v", err)
-	}
-}
-
-func TestRegisterRejectsInvalidRetentionPolicy(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	for _, policy := range []RetentionPolicy{
-		{KeepVersions: -1},
-		{MaxAge: -time.Second},
-	} {
-		rv := newRetentionVault("bad")
-		rv.setRetentionPolicy(policy)
-		if err := hub.Register(rv); err == nil {
-			t.Fatalf("Register with invalid policy %+v must fail", policy)
-		}
-	}
-}
-
-func TestPerAdaptorRetentionPolicy(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	gsm := newRetentionVault("gsm")
-	gsm.setRetentionPolicy(RetentionPolicy{KeepVersions: 2})
-	vault := newRetentionVault("vault")
-	vault.setRetentionPolicy(RetentionPolicy{KeepVersions: 3})
-	for _, a := range []*retentionVault{gsm, vault} {
-		if err := hub.Register(a); err != nil {
-			t.Fatalf("Register %q: %v", a.Name(), err)
-		}
-	}
-
-	ref := Ref{Key: "db/password"}
-	for i := 0; i < 4; i++ {
-		if err := hub.Rotate(context.Background(), ref, nil, "gsm", "vault"); err != nil {
-			t.Fatalf("Rotate %d: %v", i+1, err)
-		}
-	}
-	if got := gsm.versionCount(ref.Key); got != 2 {
-		t.Fatalf("gsm holds %d versions under keep-2, want 2", got)
-	}
-	if got := vault.versionCount(ref.Key); got != 3 {
-		t.Fatalf("vault holds %d versions under keep-3, want 3", got)
-	}
-}
-
-func TestPruneEnforcesConfiguredRetention(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 2})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	for i := 0; i < 4; i++ {
-		rv.seed(ref.Key, "", []byte{byte(i)})
-	}
-
-	deleted, err := hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if len(deleted) != 2 || deleted[0] != "v1" || deleted[1] != "v2" {
-		t.Fatalf("deleted versions = %v, want [v1 v2]", deleted)
-	}
-	if got := rv.versionCount(ref.Key); got != 2 {
-		t.Fatalf("backend holds %d versions, want 2", got)
-	}
-	// The newest two survived.
-	versions, err := rv.ListVersions(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("ListVersions: %v", err)
-	}
-	if len(versions) != 2 || versions[0].ID != "v3" || versions[1].ID != "v4" {
-		t.Fatalf("remaining versions = %v, want [v3 v4]", versions)
-	}
-}
-
-func TestPruneVersionTTLRetiresExpiredVersions(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: 90 * time.Minute})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	now := time.Now().UTC()
-	rv.seedAt(ref.Key, "v1", now.Add(-3*time.Hour), []byte("old-1"))
-	rv.seedAt(ref.Key, "v2", now.Add(-2*time.Hour), []byte("old-2"))
-	rv.seedAt(ref.Key, "v3", now.Add(-30*time.Minute), []byte("fresh"))
-
-	deleted, err := hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if len(deleted) != 2 || deleted[0] != "v1" || deleted[1] != "v2" {
-		t.Fatalf("deleted versions = %v, want [v1 v2]", deleted)
-	}
-	if got := rv.versionCount(ref.Key); got != 1 {
-		t.Fatalf("backend holds %d versions, want 1", got)
-	}
-	if _, err := rv.Get(context.Background(), ref); err != nil {
-		t.Fatalf("latest value unreadable after TTL pruning: %v", err)
-	}
-}
-
-func TestPruneNeverRetiresLatestVersionForAge(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: time.Hour})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	now := time.Now().UTC()
-
-	// Sole version older than MaxAge: latest must survive (no rotation has
-	// happened, so it is the only readable value).
-	rv.seedAt(ref.Key, "v1", now.Add(-3*time.Hour), []byte("only"))
-	deleted, err := hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune (sole stale version): %v", err)
-	}
-	if len(deleted) != 0 {
-		t.Fatalf("deleted versions = %v, want none (latest is protected)", deleted)
-	}
-	if _, err := rv.Get(context.Background(), ref); err != nil {
-		t.Fatalf("latest sole version unreadable after TTL prune: %v", err)
-	}
-
-	// Multiple versions all older than MaxAge: stale older versions are
-	// retired, but the latest stays readable.
-	rv.seedAt(ref.Key, "v2", now.Add(-2*time.Hour), []byte("old"))
-	rv.seedAt(ref.Key, "v3", now.Add(-90*time.Minute), []byte("also-old"))
-	deleted, err = hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune (all old): %v", err)
-	}
-	wantDeleted := []string{"v1", "v2"}
-	if len(deleted) != len(wantDeleted) || deleted[0] != wantDeleted[0] || deleted[1] != wantDeleted[1] {
-		t.Fatalf("deleted versions = %v, want %v", deleted, wantDeleted)
-	}
-	if _, err := rv.Get(context.Background(), ref); err != nil {
-		t.Fatalf("latest version unreadable after TTL prune: %v", err)
-	}
-}
-
-func TestPruneFailsClosedOnMisorderedVersionList(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 1})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	now := time.Now().UTC()
-	// Violates the oldest-first contract: newer timestamp listed first.
-	rv.seedAt(ref.Key, "newer-first", now.Add(-time.Hour), []byte("a"))
-	rv.seedAt(ref.Key, "older-last", now.Add(-2*time.Hour), []byte("b"))
-
-	deleted, err := hub.Prune(context.Background(), ref)
-	if !errors.Is(err, ErrInvalidVersionOrder) {
-		t.Fatalf("Prune error = %v, want ErrInvalidVersionOrder", err)
-	}
-	if len(deleted) != 0 {
-		t.Fatalf("deleted versions = %v, want none on misordered list", deleted)
-	}
-	if got := rv.versionCount(ref.Key); got != 2 {
-		t.Fatalf("backend holds %d versions, want 2 (fail-closed)", got)
-	}
-}
-
-func TestVersionTTLOverridesKeepWindowForExpiredVersions(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{KeepVersions: 3, MaxAge: 30 * time.Minute})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	now := time.Now().UTC()
-	rv.seedAt(ref.Key, "v1", now.Add(-2*time.Hour), []byte("stale"))
-	rv.seedAt(ref.Key, "v2", now.Add(-20*time.Minute), []byte("mid"))
-	rv.seedAt(ref.Key, "v3", now.Add(-10*time.Minute), []byte("fresh"))
-
-	// All three fit the keep-3 window, but the TTL retires the stale one:
-	// MaxAge is authoritative even inside the count window.
-	deleted, err := hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if len(deleted) != 1 || deleted[0] != "v1" {
-		t.Fatalf("deleted versions = %v, want [v1]", deleted)
-	}
-	if got := rv.versionCount(ref.Key); got != 2 {
-		t.Fatalf("backend holds %d versions, want 2", got)
-	}
-}
-
-func TestPruneIntervalOptionValidation(t *testing.T) {
-	master := newTestMaster(t)
-
-	if _, err := newTestHub(t, master, WithPruneInterval(0)); err == nil {
-		t.Fatal("WithPruneInterval(0) must fail")
-	}
-	if _, err := newTestHub(t, master, WithPruneInterval(-time.Second)); err == nil {
-		t.Fatal("WithPruneInterval with a negative interval must fail")
-	}
-
-	// Module policies register after New, so an interval without a policy is
-	// accepted and simply a no-op until a Pruner with an active policy is
-	// registered.
-	hub, err := newTestHub(t, master, WithPruneInterval(time.Hour))
-	if err != nil {
-		t.Fatalf("New with interval: %v", err)
-	}
-	if err := hub.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := hub.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
-}
-
-func TestPruneIntervalRetiresTrackedExpiredVersions(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master, WithPruneInterval(10*time.Millisecond))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: 5 * time.Second})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	untracked := Ref{Key: "db/untracked"}
-	now := time.Now().UTC()
-	rv.seedAt(ref.Key, "old", now.Add(-time.Hour), []byte("stale"))
-	rv.seedAt(ref.Key, "fresh", now, []byte("fresh"))
-	rv.seedAt(untracked.Key, "old", now.Add(-time.Hour), []byte("never-tracked"))
-
-	// Reading through the Hub records the ref for the background prune loop;
-	// the untracked key is never seen and must stay untouched.
-	if _, err := hub.Envelope(context.Background(), ref); err != nil {
-		t.Fatalf("Envelope: %v", err)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for rv.versionCount(ref.Key) != 1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("background prune did not retire stale version: count=%d", rv.versionCount(ref.Key))
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	versions, err := rv.ListVersions(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("ListVersions: %v", err)
-	}
-	if len(versions) != 1 || versions[0].ID != "fresh" {
-		t.Fatalf("remaining versions = %v, want [fresh]", versions)
-	}
-	if got := rv.versionCount(untracked.Key); got != 1 {
-		t.Fatalf("untracked ref holds %d versions, want 1", got)
-	}
-}
-
-func TestPruneIntervalStopsOnClose(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master, WithPruneInterval(10*time.Millisecond))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: time.Minute})
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	rv.seedAt(ref.Key, "old", time.Now().UTC().Add(-time.Hour), []byte("stale"))
-	if _, err := hub.Envelope(context.Background(), ref); err != nil {
-		t.Fatalf("Envelope: %v", err)
-	}
-
-	if err := hub.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := hub.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
-	calls := rv.listCount()
-	time.Sleep(50 * time.Millisecond)
-	if got := rv.listCount(); got != calls {
-		t.Fatalf("background prune kept running after Close: list calls %d -> %d", calls, got)
-	}
-	if _, err := hub.Prune(context.Background(), ref); !errors.Is(err, ErrHubClosed) {
-		t.Fatalf("Prune after Close err = %v, want ErrHubClosed", err)
-	}
-}
-
-func TestRefTrackerBounded(t *testing.T) {
-	tracker := newRefTracker(2)
-	tracker.add(Ref{Adaptor: "a", Key: "k1", Version: "v1"})
-	tracker.add(Ref{Adaptor: "a", Key: "k2"})
-	tracker.add(Ref{Adaptor: "a", Key: "k1"}) // touch k1: k2 becomes oldest
-	tracker.add(Ref{Adaptor: "a", Key: "k3"})
-
-	got := tracker.snapshot()
-	want := []Ref{
-		{Adaptor: "a", Key: "k1"},
-		{Adaptor: "a", Key: "k3"},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("snapshot = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("snapshot[%d] = %v, want %v", i, got[i], want[i])
-		}
-	}
-}
-
-func TestVersionTTLNeverDeletesUnknownAge(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	rv := newRetentionVault("rv")
-	rv.setRetentionPolicy(RetentionPolicy{MaxAge: time.Minute})
-	rv.reportZeroTime = true // backend that does not expose creation times
-	if err := hub.Register(rv); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("rv"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	ref := Ref{Key: "db/password"}
-	for i := 0; i < 3; i++ {
-		rv.seed(ref.Key, "", []byte{byte(i)})
-	}
-
-	deleted, err := hub.Prune(context.Background(), ref)
-	if err != nil {
-		t.Fatalf("Prune: %v", err)
-	}
-	if len(deleted) != 0 {
-		t.Fatalf("TTL deleted versions with unknown age: %v", deleted)
-	}
-	if got := rv.versionCount(ref.Key); got != 3 {
-		t.Fatalf("backend holds %d versions, want 3 (fail-safe)", got)
+		t.Fatalf("latest unreadable after failed prune: %v", err)
 	}
 }
 
@@ -804,35 +336,292 @@ func TestRelayEnforcesRetentionOnDestination(t *testing.T) {
 
 	src := newRetentionVault("src")
 	dst := newRetentionVault("dst")
-	dst.setRetentionPolicy(RetentionPolicy{KeepVersions: 2})
-	for _, v := range []*retentionVault{src, dst} {
-		if err := hub.Register(v); err != nil {
-			t.Fatalf("Register %q: %v", v.Name(), err)
-		}
-	}
+	_ = hub.Register(src)
+	_ = hub.Register(dst)
 
-	from := Ref{Adaptor: "src", Key: "db/password"}
-	to := Ref{Adaptor: "dst", Key: "db/password"}
-	blob := sealForTest(t, from, master, "relay-value")
-	src.seed(from.Key, "v1", blob)
-	// Destination already holds two stale versions.
-	dst.seed(to.Key, "old-1", []byte("stale-1"))
-	dst.seed(to.Key, "old-2", []byte("stale-2"))
-
-	if err := hub.Relay(context.Background(), from, to); err != nil {
-		t.Fatalf("Relay: %v", err)
-	}
-
-	// Relay added one version (3 total) and retention kept only the newest
-	// two: the copied envelope plus the last transition version.
-	if got := dst.versionCount(to.Key); got != 2 {
-		t.Fatalf("destination holds %d versions, want 2", got)
-	}
-	versions, err := dst.ListVersions(context.Background(), to)
+	refKey := "svc/shared"
+	srcRef := Ref{Adaptor: "src", Key: refKey}
+	dstRef := Ref{Adaptor: "dst", Key: refKey}
+	_, err = hub.RegisterOp(&fakeOp{
+		name:      "shared",
+		ref:       srcRef,
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: 0, GraceTTL: time.Hour},
+	})
 	if err != nil {
-		t.Fatalf("ListVersions: %v", err)
+		t.Fatalf("RegisterOp: %v", err)
 	}
-	if len(versions) != 2 || versions[0].ID != "old-2" {
-		t.Fatalf("remaining destination versions = %v, want [old-2 <new>]", versions)
+	sealed := sealForTest(t, srcRef, master, "relay-val")
+	src.seed(refKey, "s1", sealed)
+	dst.seed(refKey, "d1", sealed)
+	dst.seed(refKey, "d2", sealed)
+
+	// Relaying to unowned dst applies no policy unless dst has an owner.
+	if err := hub.Relay(context.Background(), srcRef, dstRef); err != nil {
+		t.Fatalf("Relay unowned dst: %v", err)
+	}
+	// If dst is owned by a DIFFERENT module, Relay must fail closed.
+	_, err = hub.RegisterOp(&fakeOp{
+		name:      "other",
+		ref:       dstRef,
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: 0, GraceTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatalf("RegisterOp other: %v", err)
+	}
+	if err := hub.Relay(context.Background(), srcRef, dstRef); !errors.Is(err, ErrDuplicateModuleRef) {
+		t.Fatalf("cross-module Relay err = %v, want ErrDuplicateModuleRef", err)
+	}
+}
+
+func TestPruneEnforcesModuleLifecyclePolicyAndAudits(t *testing.T) {
+	master := newTestMaster(t)
+	ring := NewRingAuditLogger(16)
+	hub, err := newTestHub(t, master, WithAuditLogger(ring))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Key: "db/password"}
+	_, err = hub.RegisterOp(&fakeOp{
+		name:      "db",
+		ref:       ref,
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: 0, GraceTTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatalf("RegisterOp: %v", err)
+	}
+
+	now := time.Now().UTC()
+	rv.seedAt(ref.Key, "v1", now.Add(-3*time.Hour), []byte("old-1"))
+	rv.seedAt(ref.Key, "v2", now.Add(-2*time.Hour), []byte("old-2"))
+	rv.seedAt(ref.Key, "v3", now.Add(-10*time.Minute), []byte("fresh"))
+
+	deleted, err := hub.Prune(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if len(deleted) != 2 || deleted[0] != "v1" || deleted[1] != "v2" {
+		t.Fatalf("deleted = %v, want [v1 v2]", deleted)
+	}
+	if got := rv.versionCount(ref.Key); got != 1 {
+		t.Fatalf("remaining count = %d, want 1", got)
+	}
+	if ring.Len() != 2 {
+		t.Fatalf("audit events = %d, want 2", ring.Len())
+	}
+}
+
+func TestPruneNeverRetiresLatestVersionAndFailsClosedOnBadOrder(t *testing.T) {
+	master := newTestMaster(t)
+	hub, _ := newTestHub(t, master)
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Key: "db/password"}
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "db",
+		ref:       ref,
+		lifecycle: LifecyclePolicy{MaxKeep: 1, TTL: 0, GraceTTL: time.Minute},
+	})
+
+	now := time.Now().UTC()
+	rv.seedAt(ref.Key, "only", now.Add(-5*time.Hour), []byte("sole"))
+	deleted, err := hub.Prune(context.Background(), ref)
+	if err != nil || len(deleted) != 0 {
+		t.Fatalf("sole latest must survive: deleted=%v err=%v", deleted, err)
+	}
+	if _, err := rv.Get(context.Background(), ref); err != nil {
+		t.Fatalf("sole latest unreadable: %v", err)
+	}
+
+	// Multiple versions all older than GraceTTL: older retired, latest survives.
+	rv.seedAt(ref.Key, "v2", now.Add(-4*time.Hour), []byte("old-2"))
+	rv.seedAt(ref.Key, "v3", now.Add(-3*time.Hour), []byte("old-3"))
+	deleted, err = hub.Prune(context.Background(), ref)
+	if err != nil || len(deleted) != 2 || deleted[0] != "only" || deleted[1] != "v2" {
+		t.Fatalf("all-old prune: deleted=%v err=%v, want [only v2]", deleted, err)
+	}
+	if _, err := rv.Get(context.Background(), ref); err != nil {
+		t.Fatalf("latest unreadable after all-old prune: %v", err)
+	}
+
+	// Misordered timestamps must fail closed with zero deletions.
+	rv.keys[ref.Key] = []retentionEntry{
+		{version: "newer", createdAt: now.Add(-time.Hour), payload: []byte("a")},
+		{version: "older", createdAt: now.Add(-2 * time.Hour), payload: []byte("b")},
+	}
+	deleted, err = hub.Prune(context.Background(), ref)
+	if !errors.Is(err, ErrInvalidVersionOrder) || len(deleted) != 0 {
+		t.Fatalf("misordered list: deleted=%v err=%v, want ErrInvalidVersionOrder", deleted, err)
+	}
+}
+
+func TestGraceTTLNeverDeletesUnknownAge(t *testing.T) {
+	master := newTestMaster(t)
+	hub, _ := newTestHub(t, master)
+	defer func() { _ = hub.Close() }()
+
+	rv := newRetentionVault("rv")
+	rv.reportZeroTime = true
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Key: "db/password"}
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "db",
+		ref:       ref,
+		lifecycle: LifecyclePolicy{MaxKeep: 5, TTL: 0, GraceTTL: time.Minute},
+	})
+	for range 3 {
+		rv.seed(ref.Key, "", []byte("v"))
+	}
+
+	deleted, err := hub.Prune(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if len(deleted) != 0 || rv.versionCount(ref.Key) != 3 {
+		t.Fatalf("unknown-age versions must not be deleted by GraceTTL: deleted=%v count=%d", deleted, rv.versionCount(ref.Key))
+	}
+}
+
+func TestPruneValidatesModuleTargetsAndVersionStore(t *testing.T) {
+	master := newTestMaster(t)
+	hub, _ := newTestHub(t, master)
+	defer func() { _ = hub.Close() }()
+
+	_ = hub.Register(&fakeVault{name: "novs"})
+	if _, err := hub.Prune(context.Background(), Ref{Adaptor: "novs", Key: "  "}); err == nil {
+		t.Fatal("Prune with empty ref.Key must fail")
+	}
+	if _, err := hub.Prune(context.Background(), Ref{Adaptor: "novs", Key: "k"}, "ghost"); !errors.Is(err, ErrAdaptorNotFound) {
+		t.Fatalf("want ErrAdaptorNotFound for unknown target, got %v", err)
+	}
+	if _, err := hub.Prune(context.Background(), Ref{Adaptor: "novs", Key: "unregistered"}); !errors.Is(err, ErrOpNotFound) {
+		t.Fatalf("want ErrOpNotFound for unregistered ref, got %v", err)
+	}
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "mod",
+		ref:       Ref{Adaptor: "novs", Key: "k"},
+		lifecycle: LifecyclePolicy{MaxKeep: 1},
+	})
+	if _, err := hub.Prune(context.Background(), Ref{Adaptor: "novs", Key: "k"}); !errors.Is(err, ErrVersionStoreNotSupported) {
+		t.Fatalf("want ErrVersionStoreNotSupported, got %v", err)
+	}
+
+	// P1-2 regression: Prune must resolve policy per target, not apply mod A's
+	// policy to mod B's vault when passed as an explicit target.
+	rv1 := newRetentionVault("rv1")
+	rv2 := newRetentionVault("rv2")
+	_ = hub.Register(rv1)
+	_ = hub.Register(rv2)
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "mod1",
+		ref:       Ref{Adaptor: "rv1", Key: "shared"},
+		lifecycle: LifecyclePolicy{MaxKeep: 1, TTL: 0, GraceTTL: time.Minute},
+	})
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "mod2",
+		ref:       Ref{Adaptor: "rv2", Key: "shared"},
+		lifecycle: LifecyclePolicy{MaxKeep: 3, TTL: 0, GraceTTL: 24 * time.Hour},
+	})
+	now := time.Now().UTC()
+	for i := range 3 {
+		rv2.seedAt("shared", fmt.Sprintf("v%d", i+1), now.Add(-time.Minute), []byte("x"))
+	}
+	deleted, err := hub.Prune(context.Background(), Ref{Adaptor: "rv1", Key: "shared"}, "rv2")
+	if err != nil {
+		t.Fatalf("Prune rv2: %v", err)
+	}
+	if len(deleted) != 0 || rv2.versionCount("shared") != 3 {
+		t.Fatalf("rv2 should use mod2 policy (keep 3), got deleted=%v count=%d", deleted, rv2.versionCount("shared"))
+	}
+}
+
+func TestPruneIntervalOptionValidation(t *testing.T) {
+	master := newTestMaster(t)
+	if _, err := newTestHub(t, master, WithPruneInterval(0)); err == nil {
+		t.Fatal("WithPruneInterval(0) must fail")
+	}
+	if _, err := newTestHub(t, master, WithPruneInterval(-time.Second)); err == nil {
+		t.Fatal("WithPruneInterval(-1s) must fail")
+	}
+	hub, err := newTestHub(t, master, WithPruneInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("New with interval: %v", err)
+	}
+	_ = hub.Close()
+}
+
+func TestPruneIntervalRetiresAndStopsOnClose(t *testing.T) {
+	master := newTestMaster(t)
+	hub, err := newTestHub(t, master, WithPruneInterval(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	rv := newRetentionVault("rv")
+	_ = hub.Register(rv)
+	_ = hub.SetDefault("rv")
+
+	ref := Ref{Key: "db/password"}
+	untracked := Ref{Key: "db/untracked"}
+	_, _ = hub.RegisterOp(&fakeOp{
+		name:      "db",
+		ref:       ref,
+		lifecycle: LifecyclePolicy{MaxKeep: 2, TTL: 0, GraceTTL: time.Minute},
+	})
+	now := time.Now().UTC()
+	rv.seedAt(ref.Key, "old", now.Add(-time.Hour), sealForTest(t, ref, master, "old"))
+	rv.seedAt(ref.Key, "fresh", now, sealForTest(t, ref, master, "fresh"))
+	rv.seedAt(untracked.Key, "old", now.Add(-time.Hour), sealForTest(t, untracked, master, "old"))
+
+	if _, err := hub.Refresh(context.Background(), ref); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rv.versionCount(ref.Key) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("background prune did not retire stale version: count=%d", rv.versionCount(ref.Key))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := rv.versionCount(untracked.Key); got != 1 {
+		t.Fatalf("untracked key count = %d, want 1", got)
+	}
+
+	if err := hub.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	calls := rv.listCount()
+	time.Sleep(50 * time.Millisecond)
+	if got := rv.listCount(); got != calls {
+		t.Fatalf("background prune kept running after Close: %d -> %d", calls, got)
+	}
+	if _, err := hub.Prune(context.Background(), ref); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("Prune after Close = %v, want ErrHubClosed", err)
+	}
+}
+
+func TestRefTrackerBounded(t *testing.T) {
+	tracker := newRefTracker(2)
+	tracker.add(Ref{Adaptor: "a", Key: "k1", Version: "v1"})
+	tracker.add(Ref{Adaptor: "a", Key: "k2"})
+	tracker.add(Ref{Adaptor: "a", Key: "k1"})
+	tracker.add(Ref{Adaptor: "a", Key: "k3"})
+
+	got := tracker.snapshot()
+	want := []Ref{{Adaptor: "a", Key: "k1"}, {Adaptor: "a", Key: "k3"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("snapshot = %v, want %v", got, want)
 	}
 }

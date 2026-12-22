@@ -15,10 +15,10 @@ func TestConformancePassesForFakeAdaptor(t *testing.T) {
 	}
 }
 
-// A minimal 2-method adaptor (Name + Get only) passes: optional
-// capability checks are auto-skipped.
-func TestConformancePassesForMinimalReadOnly(t *testing.T) {
-	minimal := NewReadOnlyAdaptor(NewFakeAdaptor("minimal"))
+// A minimal 4-method vault adaptor (Name + Get + Put + Rotate only) passes:
+// optional VersionStore checks are auto-skipped.
+func TestConformancePassesForMinimalCoreAdaptor(t *testing.T) {
+	minimal := NewCoreAdaptor(NewFakeAdaptor("minimal"))
 	Conformance(t, minimal)
 }
 

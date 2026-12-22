@@ -1,6 +1,6 @@
 # internal/envelope/envelope.go
 
-- imports: 0 exact, 8 lazy (7 specifiers unresolved)
+- imports: 0 exact, 12 lazy (7 specifiers unresolved)
 - `KeyResolver` (type, line 59)
 - `DEKUnwrapper` (type, line 63)
 - `Header` (type, line 66)

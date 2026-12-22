@@ -1,5 +1,10 @@
 # Rencana Tindak Lanjut v1 (Pra-Release)
 
+> **Catatan 2026-12-22:** Dokumen ini adalah snapshot historis v1 (2026-12-21)
+> sebelum perubahan M7 (`DEC-20261222-163331`, `DEC-20261222-163332`) yang
+> menghapus CLI bawaan (`cli/prune.go`), `Pruner`, `RetentionPolicy`, dan
+> `ErrRetentionPolicyNotConfigured`.
+
 Tanggal: 2026-12-21 · Status: **selesai** (lihat Status Eksekusi) · Basis: audit commit `18f08ea`
 (fitur retensi versi) + verifikasi test/race/vet pada 2026-12-21.
 

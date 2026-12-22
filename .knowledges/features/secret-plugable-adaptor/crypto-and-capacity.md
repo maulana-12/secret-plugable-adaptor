@@ -1,6 +1,6 @@
 # Crypto & Capacity — Envelope, Rotasi Kunci, Spot
 
-Status: v1 (terimplementasi) · Melengkapi `prd.md` dan `detail-plan.md`.
+Status: v1 historis (sebagian digantikan M7 pada 2026-12-22 — lihat `DEC-20261222-163331`, `DEC-20261222-163332`) · Melengkapi `prd.md` dan `detail-plan.md`.
 
 Keputusan dasar: **hub tidak pernah membaca env** — env/file/KMS adalah
 domain BE yang mengintegrasikan (mereka yang mengaturnya). Hub hanya
@@ -31,15 +31,15 @@ Metadata (ref, versi, adaptor asal) tetap plaintext di config/log.
 | Nilai secret | **AES-256-GCM** (stdlib) | Cepat (AES-NI), AEAD, ukuran payload bebas sampai cap; satu-satunya cipher di core |
 | Sub-key | **HKDF-SHA256** (stdlib) | Derive DEK per-ref dari master key |
 | Wrap DEK | RSA-OAEP-SHA256 (stdlib), hanya mode provider | RSA **tidak pernah** mengenkripsi nilai (batas plaintext ~446 B @3072-bit, lambat) — hanya membungkus DEK 32 B |
-| Cipher alternatif | ChaCha20-Poly1305 | Untuk mesin tanpa AES-NI — via crypto adaptor, bukan core |
-| KDF passphrase | **Argon2id** | Memory-hard, tahan GPU — via CryptoAdaptor pihak ketiga (x/crypto), bukan core dan bukan repo kita; derivasi berjalan di dalam Spot claim (default m=64 MiB, t=3, p=4) |
+| Cipher alternatif | — | Tidak ada di v1; core hanya AES-256-GCM + HKDF-SHA256 (stdlib) |
+| KDF passphrase | — | Tidak ada KDF passphrase di core; core hanya HKDF-SHA256 (stdlib). Kebutuhan lain ditangani module adaptor (`OpAdaptor`) |
 
 Struktur envelope: `spa1|1|keyid|dekwrap|nonce|ct|tag` — magic dan versi
 literal, `keyid` teks biasa, field biner (`dekwrap`/`nonce`/`ct`/`tag`)
 base64url; `dekwrap` kosong
 pada mode keyfile (DEK = HKDF(master, ref)), berisi DEK ter-wrap pada mode
-provider. Dua mode ini menjaga core tetap stdlib-only; provider
-(KMS/RSA/Argon2) tinggal colok.
+provider. Core tetap stdlib-only; tidak ada `CryptoAdaptor` (dihapus
+2026-12-22) dan pertukaran data/kripto ditangani module adaptor.
 
 ## 3. Rotasi kunci & transition period (c)
 
@@ -130,28 +130,24 @@ out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plai
   fail-fast; pola retry/backoff ditentukan BE sendiri.
 - `Release` otomatis saat panic/ctx-cancel (recover di wrapper) — spot
   tidak pernah bocor.
-- Spot juga dipakai KDF: `Claim(Bytes: 64 MiB)` sebelum Argon2id →
-  derivasi ikut terhitung dalam budget §6.
+- BE/module adaptor dapat memegang Spot sebelum operasi berat (mis.
+  derivasi di `OpAdaptor.Run`); alokasi ikut terhitung dalam budget §6.
 - Metrik via expvar (stdlib): queue depth, wait p50/p99, grant/deny per
   kelas prioritas.
 
-## 8. Crypto 3rd-party pluggable, hub tetap kecil
+## 8. Core stdlib; pertukaran data lewat module adaptor
 
-- Capability baru **`CryptoAdaptor`** (namespace terpisah dari secret
-  adaptor): `WrapDEK` / `UnwrapDEK` / `KDF`. KMS, RSA-wrap, Argon2, atau
-  vendor kripto milik tim lain cukup colok di sini.
-- **Bukan layanan kripto aplikasi** — `CryptoAdaptor` hanya melayani
-  envelope hub sendiri (wrap DEK, KDF kunci). Di luar envelope, hub
-  menyediakan operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/
-  `HMAC`/`Verify`, gaya KMS) dan `OpAdaptor` untuk operasi berbentuk bisnis
-  yang berjalan di dalam enclave; hub tetap tidak mengenal arti operasi
-  bisnis tersebut.
+- **`CryptoAdaptor` dihapus (2026-12-22)** begitu pula operasi kripto
+  generik bawaan Hub (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`): jalur
+  ke-3 yang langsung berhubungan dengan BE dan 0 caller produksi.
+- BE hanya berhubungan dengan **module adaptor** (`OpAdaptor`) lewat
+  `hub.Execute` untuk pertukaran data — termasuk `Encrypt`/`Decrypt`/
+  `Sign`/`HMAC`/`Verify`, dll. — di dalam enclave; hasil jadi yang kembali.
 - Core tetap: AES-256-GCM + HKDF-SHA256 (**keduanya stdlib**) + envelope +
-  policy. Tidak ada x/crypto di core; Argon2/KMS hidup di adaptor pihak
-  ketiga — repo tidak menyertakan implementasinya. Default envelope tanpa
-  `CryptoAdaptor` = keyfile + HKDF (stdlib murni).
+  policy. Tidak ada x/crypto di core; repo tidak menyertakan implementasi
+  kripto pihak ketiga.
 - Hub kecil = kontrak kecil: envelope + keyring + spot/queue + admission;
-  mekanika kripto berat semuanya di adaptor.
+  operasi kripto/data hidup di module adaptor.
 
 ## 9. Acceptance criteria
 
@@ -162,7 +158,7 @@ out, err := hub.Execute(ctx, ref, op, in) // berjalan selama spot dipegang; plai
    retire tepat waktu lalu di-wipe.
 4. Simulasi MemAvailable rendah: alokasi ditolak/di-queue, proses tetap
    hidup (bukan OOM); pemanggil interaktif menerima grant setelah spot bebas.
-5. Derivasi Argon2 (64 MiB) tercatat dalam `locked_in_use` selama berjalan.
+5. Claim besar (mis. 64 MiB) tercatat dalam `locked_in_use` selama berjalan.
 6. Queue penuh: background drop+reschedule; interaktif menunggu ≤ deadline.
 7. Coalesce: N pemanggil untuk ref+versi sama → tepat 1 kali Open.
 

@@ -1,10 +1,16 @@
 # Security Review Internal — v1
 
+> **Catatan 2026-12-22:** Review ini adalah snapshot v1 (2026-12-17 / 2026-12-21)
+> sebelum perubahan M7 (`DEC-20261222-163331`, `DEC-20261222-163332`) yang
+> menghapus CLI bawaan, `Watcher`/`Versioner`/`RotationWatcher`, `Envelope()`,
+> `WithPlaintextRefs`, `SecretSpecProvider`, `RotateForOps`, dan `Pruner`.
+
 Tanggal: 2026-12-17 (v1) · Diperbarui: 2026-12-21 (review fitur retensi +
 SecretSpecProvider)
 Scope: core (`secret/`, `internal/`), CLI kit (`cli/`), `cmd/secret-adaptor`,
 `adaptortest/` · Referensi: PRD §8 (model keamanan), §9 (acceptance
-criteria), §10 (NFR), DEC-20261216-140500 (model konsumsi),
+criteria), §10 (NFR), DEC-20261216-140500 (model konsumsi; digantikan
+DEC-20261222-153346 — jalur kripto generik/CryptoAdaptor dihapus),
 DEC-20261217-090547 (governance break-glass), DEC-20261217-090607 (CLI get),
 DEC-20261221-090852 (retensi/Pruner), DEC-20261221-090857 (default TTL cache),
 DEC-20261221-110531 (SecretSpecProvider).
@@ -34,7 +40,7 @@ review SecretSpecProvider/RotateFor (2026-12-21) di §Review SecretSpecProvider.
 | 11 | Cache: hit tanpa panggil vault; entry ciphertext; invalidasi benar | `TestCiphertextCache_RejectsPlaintextUnlessBreakGlass`, `TestCiphertextCache_TTLExpiryAndLRUEviction`, `TestCiphertextCache_ReplaceAndInvalidationPaths` | ✅ |
 | 12 | CLI rotate = jalur core identik (tanpa logika sendiri) | `runRotate` → `hub.Rotate` wrapper tipis; generator builder cukup membungkus `secret.Generator` | ✅ |
 | 13 | Repo tanpa adaptor produksi | `cmd/secret-adaptor.registerAdaptors()` kosong (hanya contoh komentar); guard deps | ✅ |
-| 14 | Tanpa path publik ke plaintext/kunci | `TestNoPublicPlaintextAccessors`; Execute/ops generik mengembalikan hasil jadi; Subscribe metadata-only | ✅ |
+| 14 | Tanpa path publik ke plaintext/kunci | `TestNoPublicPlaintextAccessors`; `Execute` (module adaptor) mengembalikan hasil jadi; Subscribe metadata-only; jalur kripto generik dihapus 2026-12-22 | ✅ |
 | 15 | Relay zero-plaintext; transplant ditolak | `TestCLIRefreshRelayAndRewrap` (relay byte-identical), guard key `hub_rotate.Relay` | ✅ |
 | 16 | Retensi versi fail-safe (latest dilindungi, umur tak diketahui aman, urutan salah fail-closed, CLI metadata-only) | `TestPruneNeverRetiresLatestVersionForAge`, `TestPruneFailsClosedOnMisorderedVersionList`, `TestVersionTTLNeverDeletesUnknownAge`, `TestRegisterRejectsInvalidRetentionPolicy`, `TestPruneIntervalStopsOnClose`, `TestCLIPruneAppliesRetentionAndLogsMetadataOnly`, `TestCLIPruneErrorsAndUsage` | ✅ |
 | 17 | Deklarasi secret module adaptor fail-closed (spec tervalidasi saat registrasi, multi-op reconcile, oversize ditolak sebelum push, CLI `--op` tegas) | `TestRegisterOpValidatesSecretSpec`, `TestRotateForUsesModuleSecretSpec`, `TestRotateForOpsReconcilesSpecs`, `TestRotateForRejectsOversizeDeclaredSpec`, `TestRotateForRejectsOversizeEncodedFormats`, `TestRotateForOpsFanOutToTargets`, `TestCLIRotateWithModuleSecretSpec`, `TestCLIRotateOpEmptyAndConfigOverrideWarning` | ✅ |

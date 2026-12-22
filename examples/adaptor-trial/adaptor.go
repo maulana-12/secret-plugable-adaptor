@@ -1,15 +1,7 @@
 // Package trial is a deliberately out-of-tree trial: it lives in its own Go
 // module (see go.mod) and imports ONLY the public API of
-// secret-plugable-adaptor. It exists to demonstrate the M4 exit criterion:
-// a third-party vault adaptor and module adapter can be implemented in a
-// foreign module without touching a single line of core, and pass the
-// conformance kit unchanged.
-//
-// The adaptor is a tiny file-backed vault: each key maps to one file whose
-// content is treated as an opaque envelope blob. It implements the required
-// 2-method contract plus the optional Writer, Versioner, and Watcher
-// capabilities via version tracking. The op adapter is a trivial
-// length-reporting operation used for the ConformanceOp trial.
+// secret-plugable-adaptor. It demonstrates a third-party vault adaptor
+// (Get, Put, Rotate, optional VersionStore) and module adaptor (OpAdaptor).
 package trial
 
 import (
@@ -25,8 +17,13 @@ import (
 	"github.com/maulana-12/secret-plugable-adaptor/secret"
 )
 
-// ErrNotFound is returned when a key does not exist in the trial vault.
+// ErrNotFound is returned when a key or version does not exist in the trial vault.
 var ErrNotFound = errors.New("trial: key not found")
+
+type storedVersion struct {
+	id        string
+	createdAt time.Time
+}
 
 // Adaptor is a file-backed trial vault adaptor owned by "the third party".
 type Adaptor struct {
@@ -34,15 +31,11 @@ type Adaptor struct {
 	dir  string
 
 	mu       sync.Mutex
-	versions map[string]string
-	watchers map[string]map[uint64]chan secret.Event
-	nextID   uint64
+	seq      uint64
+	versions map[string][]storedVersion
 }
 
-// New creates a trial adaptor storing one blob per key under dir. The
-// directory is created if missing. Blob bytes are NEVER interpreted: they
-// are whatever the Hub handed over (opaque spa1 envelopes) or whatever the
-// integrator seeded.
+// New creates a trial adaptor storing opaque blobs per key+version under dir.
 func New(name, dir string) (*Adaptor, error) {
 	if name == "" {
 		return nil, errors.New("trial: adaptor name is required")
@@ -56,155 +49,141 @@ func New(name, dir string) (*Adaptor, error) {
 	return &Adaptor{
 		name:     name,
 		dir:      dir,
-		versions: make(map[string]string),
-		watchers: make(map[string]map[uint64]chan secret.Event),
+		versions: make(map[string][]storedVersion),
 	}, nil
 }
 
 // Name implements secret.Adaptor.
 func (a *Adaptor) Name() string { return a.name }
 
-func (a *Adaptor) path(key string) string {
-	// Hex-encode the full logical key: filepath.Base would collide keys
-	// such as "a/b" and "b" into one file.
-	return filepath.Join(a.dir, hex.EncodeToString([]byte(key))+".blob")
+func (a *Adaptor) path(key, version string) string {
+	return filepath.Join(a.dir, hex.EncodeToString([]byte(key))+"_"+hex.EncodeToString([]byte(version))+".blob")
 }
 
 // Get implements secret.Adaptor: return the stored opaque bytes untouched.
 func (a *Adaptor) Get(_ context.Context, ref secret.Ref) ([]byte, error) {
-	b, err := os.ReadFile(a.path(ref.Key))
+	a.mu.Lock()
+	entries := a.versions[ref.Key]
+	if len(entries) == 0 {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: %w: %q", secret.ErrSecretNotFound, ErrNotFound, ref.Key)
+	}
+	version := ref.Version
+	if version == "" {
+		version = entries[len(entries)-1].id
+	} else {
+		found := false
+		for _, e := range entries {
+			if e.id == version {
+				found = true
+				break
+			}
+		}
+		if !found {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("%w: %q version %q", ErrNotFound, ref.Key, version)
+		}
+	}
+	a.mu.Unlock()
+
+	b, err := os.ReadFile(a.path(ref.Key, version))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %q", ErrNotFound, ref.Key)
+			return nil, fmt.Errorf("%w: %q version %q", ErrNotFound, ref.Key, version)
 		}
 		return nil, fmt.Errorf("trial: read %q: %w", ref.Key, err)
 	}
 	return b, nil
 }
 
-// Put implements secret.Writer: store the opaque bytes as a new version and
-// notify watchers with a metadata-only event.
-func (a *Adaptor) Put(_ context.Context, ref secret.Ref, value *secret.Buffer) error {
+func (a *Adaptor) writeVersion(key, explicitVersion string, value *secret.Buffer) (string, error) {
 	if value == nil || value.IsDestroyed() {
-		return secret.ErrBufferDestroyed
+		return "", secret.ErrBufferDestroyed
 	}
 	var blob []byte
 	if err := value.Reveal(func(raw []byte) error {
-		blob = append([]byte(nil), raw...) // copy out before writing
+		blob = append([]byte(nil), raw...)
 		return nil
 	}); err != nil {
-		return err
-	}
-	if err := os.WriteFile(a.path(ref.Key), blob, 0o600); err != nil {
-		return fmt.Errorf("trial: write %q: %w", ref.Key, err)
+		return "", err
 	}
 
-	a.mu.Lock()
-	old := a.versions[ref.Key]
-	version := time.Now().UTC().Format("20060102150405.000000000")
-	a.versions[ref.Key] = version
-	subs := a.snapshotWatchersLocked(ref.Key)
-	a.emit(subs, secret.Event{
-		Ref:        secret.Ref{Adaptor: a.name, Key: ref.Key, Version: version},
-		OldVersion: old,
-		NewVersion: version,
-		Reason:     secret.EventNotify,
-	})
-	a.mu.Unlock()
-	return nil
-}
-
-// Version implements secret.Versioner: report the stored version marker.
-func (a *Adaptor) Version(_ context.Context, ref secret.Ref) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v, ok := a.versions[ref.Key]
-	if !ok {
-		return "", fmt.Errorf("%w: %q has no recorded version", ErrNotFound, ref.Key)
+
+	version := explicitVersion
+	if version == "" {
+		a.seq++
+		version = fmt.Sprintf("v%d", a.seq)
 	}
-	return v, nil
+	if err := os.WriteFile(a.path(key, version), blob, 0o600); err != nil {
+		return "", fmt.Errorf("trial: write %q: %w", key, err)
+	}
+	a.versions[key] = append(a.versions[key], storedVersion{
+		id:        version,
+		createdAt: time.Now().UTC(),
+	})
+	return version, nil
 }
 
-// Watch implements secret.Watcher: stream metadata-only events for ref.Key
-// until stop is called or ctx is cancelled. Idempotent stop, ctx-aware.
-func (a *Adaptor) Watch(ctx context.Context, ref secret.Ref) (
-	events <-chan secret.Event, stop func() error, err error,
-) {
-	ch := make(chan secret.Event, 16)
+// Put implements secret.Adaptor for initial storage of opaque spa1 ciphertext.
+func (a *Adaptor) Put(_ context.Context, ref secret.Ref, value *secret.Buffer) error {
+	_, err := a.writeVersion(ref.Key, ref.Version, value)
+	return err
+}
 
+// Rotate implements secret.Adaptor for replacing a secret version with Hub-sealed ciphertext.
+func (a *Adaptor) Rotate(_ context.Context, ref secret.Ref, value *secret.Buffer) (string, error) {
+	return a.writeVersion(ref.Key, "", value)
+}
+
+// ListVersions implements secret.VersionStore (oldest first).
+func (a *Adaptor) ListVersions(_ context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
 	a.mu.Lock()
-	a.nextID++
-	id := a.nextID
-	if a.watchers[ref.Key] == nil {
-		a.watchers[ref.Key] = make(map[uint64]chan secret.Event)
+	defer a.mu.Unlock()
+	entries := a.versions[ref.Key]
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("%w: %w: %q", secret.ErrSecretNotFound, ErrNotFound, ref.Key)
 	}
-	a.watchers[ref.Key][id] = ch
-	a.mu.Unlock()
-
-	var once sync.Once
-	stopFn := func() error {
-		once.Do(func() { // idempotent: conformance calls stop twice
-			a.mu.Lock()
-			if subs, ok := a.watchers[ref.Key]; ok {
-				delete(subs, id)
-				if len(subs) == 0 {
-					delete(a.watchers, ref.Key)
-				}
-			}
-			a.mu.Unlock()
-			close(ch)
-		})
-		return nil
+	out := make([]secret.VersionInfo, len(entries))
+	for i, e := range entries {
+		out[i] = secret.VersionInfo{ID: e.id, CreatedAt: e.createdAt}
 	}
-	if ctx != nil {
-		go func() {
-			<-ctx.Done()
-			_ = stopFn()
-		}()
-	}
-	return ch, stopFn, nil
+	return out, nil
 }
 
-func (a *Adaptor) snapshotWatchersLocked(key string) []chan secret.Event {
-	subs := a.watchers[key]
-	if len(subs) == 0 {
-		return nil
-	}
-	out := make([]chan secret.Event, 0, len(subs))
-	for _, ch := range subs {
-		out = append(out, ch)
-	}
-	return out
-}
-
-// emit sends metadata-only events to watcher channels. It must be called
-// while holding a.mu: stop() closes channels under the same lock, so a send
-// can never race a close (send on closed channel panic). Sends are
-// non-blocking so a slow watcher never stalls the backend.
-func (a *Adaptor) emit(subs []chan secret.Event, ev secret.Event) {
-	for _, ch := range subs {
-		select {
-		case ch <- ev: // metadata-only event
-		default: // never block the backend on a slow watcher
+// DeleteVersion implements secret.VersionStore.
+func (a *Adaptor) DeleteVersion(_ context.Context, ref secret.Ref, version string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entries := a.versions[ref.Key]
+	for i, e := range entries {
+		if e.id == version {
+			a.versions[ref.Key] = append(entries[:i], entries[i+1:]...)
+			_ = os.Remove(a.path(ref.Key, version))
+			return nil
 		}
 	}
+	return fmt.Errorf("%w: %q version %q", ErrNotFound, ref.Key, version)
 }
 
-// ReportOp is a trial module adapter (secret.OpAdaptor): the only external
-// code that ever sees plaintext, inside the Hub's scoped reveal window. It
-// returns a finished result — never raw plaintext.
+// ReportOp is a trial module adapter (secret.OpAdaptor).
 type ReportOp struct{}
 
-// Name implements secret.OpAdaptor.
-func (ReportOp) Name() string { return "trial-report" }
+func (ReportOp) Name() string               { return "trial-report" }
+func (ReportOp) Ref() secret.Ref            { return secret.Ref{Key: "trial/report"} }
+func (ReportOp) SecretSpec() secret.SecretSpec {
+	return secret.SecretSpec{EntropyBits: 256, Format: secret.SecretFormatRaw}
+}
+func (ReportOp) Lifecycle() secret.LifecyclePolicy {
+	return secret.LifecyclePolicy{MaxKeep: 2, TTL: 24 * time.Hour, GraceTTL: time.Hour}
+}
 
-// Run reports the plaintext length and the non-secret input, consuming the
-// plaintext exclusively through the scoped Reveal callback.
 func (ReportOp) Run(_ context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {
 	if plain == nil || plain.IsDestroyed() {
 		return nil, secret.ErrBufferDestroyed
 	}
-	length := plain.Len() // metadata is fine outside the reveal scope
+	length := plain.Len()
 	out := fmt.Sprintf("trial-report input=%q secret-length=%d", string(in), length)
 	return []byte(out), nil
 }

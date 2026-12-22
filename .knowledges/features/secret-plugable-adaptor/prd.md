@@ -1,6 +1,6 @@
 # PRD — Secret Plugable Adaptor
 
-Status: v1 (terimplementasi) · Tanggal: 2026-12-16 · Bahasa: ID
+Status: v1 historis (sebagian digantikan M7 pada 2026-12-22 — lihat `DEC-20261222-163331`, `DEC-20261222-163332`, `README.md`, dan `roadmap/README.md`) · Tanggal: 2026-12-16 · Bahasa: ID
 
 ## 1. Ringkasan
 
@@ -16,8 +16,8 @@ Empat janji utama:
    core tidak pernah diubah. Core 100% stdlib Go.
 2. **Isolasi RAM & BE zero-plaintext** — secret hanya hidup di memori
    terkunci (locked RAM): tidak swap, tidak core-dump, tidak pernah jadi
-   `string`; BE tidak pernah menerima plaintext/kunci — konsumsi lewat
-   operasi kripto generik bawaan atau `Execute` (OpAdaptor).
+   `string`; BE tidak pernah menerima plaintext/kunci — konsumsi hanya lewat
+   `Execute` (OpAdaptor) yang menangani pertukaran data/kripto.
 3. **Cache isolat, ciphertext-only** — panggilan ke vault pihak ketiga
    dikurangi cache ciphertext di heap (TTL+LRU); plaintext tidak pernah
    di-cache.
@@ -44,7 +44,7 @@ Empat janji utama:
 | 2 | Set default adaptor | `hub.SetDefault("gsm")` + field `default` di config; `Ref.Adaptor == ""` berarti pakai default |
 | 3 | Trigger rotate manual (modul atau cron) | Jalur utama: API modul `hub.Rotate(ctx, ref, gen, targets...)`; CLI `secret-adaptor rotate` **opsional** = wrapper tipis untuk cron/systemd eksternal; capability `Writer`/`Rotator`; `targets` kosong memakai `ref.Adaptor`/default, daftar eksplisit untuk fan-out ke adaptor replica |
 | 4 | Tidak bergantung framework | Core hanya stdlib; SDK backend hanya di package adaptor masing-masing; CLI pakai `flag`; webhook listener pakai `net/http` (stdlib, bukan framework) |
-| 5 | Mudah digunakan | 3 langkah di library (`New → Register → Execute` atau operasi kripto generik); satu config JSON; contoh siap jalan |
+| 5 | Mudah digunakan | 3 langkah di library (`New → Register → RegisterOp → Execute`); satu config JSON; contoh siap jalan |
 | 6 | Adaptor apa pun (GSM/Vault/custom) dibuat oleh pemiliknya | Kita hanya menyediakan kontrak general adaptor + conformance test kit + panduan implementasi; implementasi (SDK backend apa pun) dibuat pihak ketiga di module mereka — repo tidak menyertakan adaptor produksi |
 | 7 | Adaptor menerima notifikasi rotate dari manager | Capability `Watcher` menerjemahkan notify native (GSM Pub/Sub pull [direkomendasikan] atau push webhook) → event hub; fallback polling via `Versioner`; jika manager rotate mandiri (self-rotating) → `Watcher` tidak wajib |
 | 8 | Secret terisolasi di RAM | Locked buffer (mmap + mlock + guard page + canary), anti core-dump, wipe eksplisit + finalizer, enclave enc/dec terisolasi |
@@ -93,9 +93,11 @@ Empat janji utama:
           │
    ┌──────┼──────────────────────────┬────────────────────────┐
    │      ▼                          ▼                        │
-   │  vault adaptor (dibuat          crypto adaptor (dibuat   │
-   │  pihak ketiga): Get +           pihak ketiga): WrapDEK   │
-   │  notify/poll/push               /KDF untuk envelope      │
+   │  vault adaptor (dibuat      module adaptor (OpAdaptor,   │
+   │  pihak ketiga): Get +       dibuat pihak ketiga/BE):     │
+   │  notify/poll/push           Run + Execute — pertukaran   │
+   │                             data/kripto (Encrypt/Decrypt/ │
+   │                             Sign/HMAC/Verify, dll.)       │
    └──────────────────────────────────────────────────────────┘
 ```
 
@@ -128,11 +130,11 @@ pun. Di jalur ini lubang plaintext tidak pernah dibuka — hub murni router
 terenkripsi (DEC-20261216-132500).
 
 **Scope & tanggung jawab** — hub adalah penjaga secret + sandbox eksekusi
-generik: enkripsi, isolasi, rotasi, operasi kripto generik bawaan, dan
-menjalankan `OpAdaptor` di dalam enclave. BE **tidak pernah menerima
-plaintext atau kunci** — konsumsi hanya lewat operasi kripto generik
-(`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`, gaya KMS: BE tukar data) atau
-`Execute` (OpAdaptor) — keduanya mengembalikan hasil jadi. Hub tidak mengenal
+generik: enkripsi/envelope, isolasi, rotasi, dan menjalankan `OpAdaptor` di
+dalam enclave. BE **tidak pernah menerima plaintext atau kunci** — konsumsi
+hanya lewat `Execute` (module adaptor/OpAdaptor) yang menangani pertukaran
+data termasuk `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` — dan mengembalikan
+hasil jadi. Tidak ada operasi kripto generik bawaan hub. Hub tidak mengenal
 arti operasi bisnis (buffer masuk/keluar opaque) dan tidak ada mekanisme
 (hook/telemetry) bagi kami untuk mengetahui apa yang dilakukan op di dalam
 scope; event hanya metadata ref+versi. Plaintext hanya ter-expose ke kode op
@@ -195,10 +197,10 @@ type SecretSpecProvider interface {
 }
 ```
 
-**Operasi kripto generik bawaan** — banyak konsumsi tidak butuh op adaptor
-sama sekali: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` adalah fungsi hub
-sendiri (gaya KMS — BE tukar data, kunci tidak pernah keluar dari enclave).
-Op adaptor dipakai untuk operasi berbentuk bisnis yang tidak kita kenal.
+**Pertukaran data & kripto** — semua operand BE (termasuk `Encrypt`/
+`Decrypt`/`Sign`/`HMAC`/`Verify`) ditangani module adaptor (`OpAdaptor`)
+lewat `hub.Execute`; kunci tidak pernah keluar dari enclave. Hub tidak
+menyediakan operasi kripto generik bawaan.
 
 Capability dideteksi dengan type assertion saat `Register`. Tidak ada adaptor
 yang dipaksa mengimplementasikan semuanya. Jika manager melakukan rotate mandiri
@@ -212,14 +214,14 @@ yang diimplementasikan, bukan tipe yang kita buat:
 | Peran | Capability penentu | Contoh implementasi (dibuat pihak ketiga) |
 |---|---|---|
 | Backend secret (vault) | wajib `Name` + `Get`; opsional `Watcher`, `Versioner`, `Writer`, `Rotator`, `Pruner` | GSM, HashiCorp Vault, custom vault-manager |
-| Module adaptor (operasi bisnis) | wajib `Name` + `Run`; opsional `SecretSpecProvider` (deklarasi bit/format secret) | op milik BE (contoh: `examples/basic`) |
-| Crypto (module) | `CryptoAdaptor`: `WrapDEK` / `UnwrapDEK` / `KDF` | Argon2id, KMS-provider, RSA-wrap |
+| Module adaptor (operasi & pertukaran data) | wajib `Name` + `Run`; opsional `SecretSpecProvider` (deklarasi bit/format secret) | op milik BE (contoh: `examples/basic`, Encrypt/Decrypt/Sign/HMAC/Verify) |
 
 Repo ini hanya menyertakan: fake adaptor untuk test, conformance test kit,
 dan panduan implementasi. Sisi *inward* (BE → hub) **bukan adaptor**: BE
-mengimport module dan memakai API langsung (`Execute`, operasi kripto
-generik, `Refresh`, `Rotate`, `Prune`, `Envelope`, `Subscribe`, `Claim`) —
-mereka konsumen, bukan plug-in.
+mengimport module dan memakai API langsung (`Execute`, `Refresh`, `Rotate`,
+`Prune`, `Envelope`, `Subscribe`, `Claim`) — mereka konsumen, bukan plug-in.
+`CryptoAdaptor` dan operasi kripto generik bawaan hub sudah dihapus
+(2026-12-22).
 
 **Semantik payload:** yang lewat di `Get`/`Put` adalah payload opaque
 (ciphertext envelope) — bukan plaintext. Hub-lah yang men-Seal sebelum `Put`
@@ -244,11 +246,11 @@ yang harus eksplisit di config (lihat §7).
 6. **BE tidak pernah menerima plaintext atau kunci** — tidak ada `Hub.Get`
    atau akses plaintext publik; `*Secret` tidak diekspor dan `Buffer.Reveal`
    hanya scoped untuk kode `OpAdaptor`/`Writer`. Konsumsi BE di luar
-   break-glass eksplisit hanya dua jalur:
-   operasi kripto generik bawaan (`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`)
-   dan `hub.Execute` (`OpAdaptor` di dalam enclave scope) — buffer locked,
-   tanpa salinan heap, wipe otomatis setelah selesai (juga saat panic).
-   Hasil jadi yang kembali ke BE.
+   break-glass eksplisit hanya satu jalur: `hub.Execute` (module adaptor
+   `OpAdaptor` di dalam enclave scope) — termasuk pertukaran data seperti
+   `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify` — buffer locked, tanpa salinan
+   heap, wipe otomatis setelah selesai (juga saat panic). Hasil jadi yang
+   kembali ke BE.
 7. **Envelope di tangan Hub, bukan adaptor** — enc/dec adalah monopoli core.
    Sebelum `Put`, Hub men-Seal nilai di enclave; adaptor/SDK backend hanya
    memindahkan ciphertext. Sesudah `Get`, Hub men-Open di enclave dan
@@ -321,8 +323,8 @@ yang harus eksplisit di config (lihat §7).
     identik (CLI tidak punya logika rotasi sendiri).
 13. Repo tidak memuat adaptor produksi apa pun — hanya fake adaptor +
     conformance kit; seluruh module bebas SDK pihak ketiga.
-14. Tidak ada path publik ke plaintext/kunci: `Execute` dan operasi generik
-    bawaan mengembalikan hanya hasil; plaintext hanya tersedia di dalam
+14. Tidak ada path publik ke plaintext/kunci: `Execute` (module adaptor)
+    mengembalikan hanya hasil; plaintext hanya tersedia di dalam
     `OpAdaptor.Run` (fake op membuktikan); `Subscribe` hanya metadata.
 15. Relay antar adaptor berjalan tanpa membuka enclave (zero-plaintext);
     transplant ciphertext lintas key ditolak (AAD key-bound).
@@ -347,7 +349,6 @@ Target pengukuran — divalidasi benchmark di M5, **bukan jaminan**:
 |---|---|---|
 | Latency `Execute` (cache hit, op trivial) | overhead hub p50 < 1 ms, p99 < 10 ms | benchmark + expvar |
 | Latency `Execute` (cache miss) | p99 ≤ vault RTT + 50 ms | fake-RTT benchmark |
-| Latency operasi generik | p50 < 0,5 ms | benchmark |
 | Throughput | ≥ 5.000 op/s per instance (op trivial, 4 worker) | load test |
 | Memori | locked ≤ ceiling 75% MemAvailable; ciphertext cache ≤ `max_entries` × ukuran rata-rata | runtime stats + test |
 | Startup | hub siap < 300 ms (tanpa network call) | benchmark |

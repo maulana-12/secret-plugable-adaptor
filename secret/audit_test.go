@@ -91,7 +91,7 @@ func TestJSONAuditLoggerValueFreeAndSanitized(t *testing.T) {
 	// static sentinel ErrorCode and strip control characters (no log injection).
 	leakyErr := fmt.Errorf("%w: raw-secret-hunter2\ninjected-line", ErrAADVerifyFailed)
 	ev := NewAuditEvent(
-		AuditActionDecrypt,
+		AuditActionExecute,
 		Ref{Adaptor: "vault\nforged", Key: "payments/hmac\r\nkey", Version: "v9"},
 		"k2\x00evil",
 		"",
@@ -114,8 +114,8 @@ func TestJSONAuditLoggerValueFreeAndSanitized(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &decoded); err != nil {
 		t.Fatalf("json.Unmarshal audit line: %v", err)
 	}
-	if decoded.Action != AuditActionDecrypt {
-		t.Fatalf("Action = %q, want %q", decoded.Action, AuditActionDecrypt)
+	if decoded.Action != AuditActionExecute {
+		t.Fatalf("Action = %q, want %q", decoded.Action, AuditActionExecute)
 	}
 	if decoded.Adaptor != "vaultforged" {
 		t.Fatalf("sanitized Adaptor = %q, want %q", decoded.Adaptor, "vaultforged")

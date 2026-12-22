@@ -31,7 +31,7 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 	sealedV1 := sealForTest(t, ref, keyV1, "envelope-secret-payload")
 
 	vault := &fakeVault{name: "fake", blobs: map[string][]byte{"svc/signing-key": bytes.Clone(sealedV1)}}
-	op := &fakeOp{name: "echo", out: []byte("out:"), echoPlain: true}
+	op := &fakeOp{name: "echo", ref: ref, out: []byte("out:")}
 
 	hub, err := New(WithKeyProvider(provV1))
 	if err != nil {
@@ -42,7 +42,8 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 	if err := hub.Register(vault); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if err := hub.RegisterOp(op); err != nil {
+	runner, err := hub.RegisterOp(op)
+	if err != nil {
 		t.Fatalf("RegisterOp: %v", err)
 	}
 	if err := hub.SetDefault("fake"); err != nil {
@@ -71,8 +72,8 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 		t.Fatalf("Rewrap: %v", err)
 	}
 
-	// Cached blob is now sealed under k2.
-	cached, ok := hub.cache.get(ref)
+	// Cached blob is stored under the resolved adaptor name ("fake").
+	cached, ok := hub.cache.get(Ref{Adaptor: "fake", Key: ref.Key})
 	if !ok {
 		t.Fatal("expected cached entry after Rewrap")
 	}
@@ -83,17 +84,22 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 		t.Fatalf("expected backend Get called once during Rewrap, got %d", got)
 	}
 
-	// Execute against cache (sealed with k2) succeeds.
-	res, err := hub.Execute(context.Background(), ref, "echo", nil)
-	if err != nil {
-		t.Fatalf("Execute after Rewrap: %v", err)
+	// Exec against cache (sealed with k2) succeeds.
+	call1 := NewOpCall(context.Background(), nil)
+	if err := runner.Exec(call1); err != nil {
+		t.Fatalf("Exec after Rewrap: %v", err)
 	}
-	if string(res) != "out:envelope-secret-payload" {
-		t.Fatalf("result = %q, want %q", res, "out:envelope-secret-payload")
+	if op.saw != "envelope-secret-payload" {
+		t.Fatalf("op saw %q, want %q", op.saw, "envelope-secret-payload")
 	}
+	call1.WatchResult(func(res OpResult, err error) {
+		if err != nil || string(res.Out) != "out:" {
+			t.Fatalf("result = (%q, %v), want %q", res.Out, err, "out:")
+		}
+	})
 
 	// During the 1h transition window, dual-read can still open the older k1
-	// envelope from the backend vault via Refresh + Execute.
+	// envelope from the backend vault via Refresh + Exec.
 	currentTime = currentTime.Add(30 * time.Minute)
 	changed, err := hub.Refresh(context.Background(), ref)
 	if err != nil {
@@ -102,22 +108,40 @@ func TestHubRewrapDurationTransitionAndExpiryWipe(t *testing.T) {
 	if !changed {
 		t.Fatal("expected Refresh to detect backend k1 blob as different from cached k2 blob")
 	}
-	resDual, err := hub.Execute(context.Background(), ref, "echo", nil)
-	if err != nil {
-		t.Fatalf("Execute during transition window (dual-read k1): %v", err)
+	call2 := NewOpCall(context.Background(), nil)
+	if err := runner.Exec(call2); err != nil {
+		t.Fatalf("Exec during transition window (dual-read k1): %v", err)
 	}
-	if string(resDual) != "out:envelope-secret-payload" {
-		t.Fatalf("dual-read result = %q, want %q", resDual, "out:envelope-secret-payload")
+	if op.saw != "envelope-secret-payload" {
+		t.Fatalf("dual-read op saw %q, want %q", op.saw, "envelope-secret-payload")
+	}
+	call2.WatchResult(func(res OpResult, err error) {
+		if err != nil || string(res.Out) != "out:" {
+			t.Fatalf("dual-read result = (%q, %v), want %q", res.Out, err, "out:")
+		}
+	})
+
+	// After Rewrap, Rotate must seal under the keyring primary (k2), NOT k1.
+	currentTime = currentTime.Add(90 * time.Minute)
+	unownedRef := Ref{Adaptor: "fake", Key: "svc/after-rewrap"}
+	if err := hub.Rotate(context.Background(), unownedRef, nil); err != nil {
+		t.Fatalf("Rotate after Rewrap: %v", err)
+	}
+	newBlob, err := vault.Get(context.Background(), unownedRef)
+	if err != nil {
+		t.Fatalf("Get rotated after Rewrap: %v", err)
+	}
+	if !bytes.Contains(newBlob, []byte("|k2|")) {
+		t.Fatalf("expected Rotate after Rewrap to seal with k2, got %q", newBlob)
 	}
 
 	// After transition window expires (2h > 1h), k1 is wiped from keyring and
 	// opening a k1-sealed envelope fails with ErrKeyNotFound.
-	currentTime = currentTime.Add(90 * time.Minute)
 	_, err = hub.Refresh(context.Background(), ref)
 	if err != nil {
 		t.Fatalf("Refresh after window expiry: %v", err)
 	}
-	_, err = hub.Execute(context.Background(), ref, "echo", nil)
+	err = runner.Exec(NewOpCall(context.Background(), nil))
 	if !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("want ErrKeyNotFound after retired key expiry, got %v", err)
 	}

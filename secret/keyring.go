@@ -1,7 +1,6 @@
 package secret
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -298,6 +297,3 @@ func (kr *keyRing) close() error {
 	}
 	return firstErr
 }
-
-// ensure context import is available for future Keyring hooks.
-var _ = context.Background

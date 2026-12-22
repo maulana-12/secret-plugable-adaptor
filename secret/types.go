@@ -17,21 +17,13 @@ type Ref struct {
 type EventReason string
 
 const (
-	// EventNotify is emitted for backend-native push notifications
-	// (e.g. GSM Pub/Sub, webhook).
-	EventNotify EventReason = "notify"
-
-	// EventPoll is emitted by the Versioner polling fallback loop.
-	EventPoll EventReason = "poll"
-
-	// EventRotatePush is emitted by hub.Rotate after a new version has
-	// been sealed and written to every Writer backend.
+	// EventRotatePush is emitted by the Hub after a new version has been
+	// sealed and written to the target vault adaptor.
 	EventRotatePush EventReason = "rotate-push"
 )
 
 // Event is a metadata-only rotation notification. It never carries
-// secret values or keys: subscribers act on ref + version identity and
-// consume fresh material through Execute.
+// secret values or keys: subscribers act on ref + version identity only.
 type Event struct {
 	Ref        Ref
 	OldVersion string
@@ -60,14 +52,4 @@ type TransitionPolicy struct {
 	// Duration is the overlap window; only meaningful when Mode is
 	// TransitionDuration.
 	Duration time.Duration
-}
-
-// RefPolicy is the per-ref policy override. Every field is opt-in and
-// must come from explicit configuration, never from the environment.
-type RefPolicy struct {
-	// Plaintext is the break-glass escape hatch: store and serve the
-	// value un-enveloped so legacy readers can consume it directly.
-	Plaintext bool
-	// Transition overrides the envelope key transition for this ref.
-	Transition TransitionPolicy
 }

@@ -95,10 +95,10 @@ func (h *Hub) pruneLoop(ctx context.Context, interval time.Duration, done chan<-
 }
 
 // runPrunePass enforces retention once across all tracked refs. Each ref is
-// evaluated against the policy declared by its target module adaptor; refs
-// whose adaptor has no Pruner or an inactive policy are no-ops. Errors are
-// best-effort and retried on the next tick; per-version deletion failures are
-// already audited by pruneVersions.
+// evaluated against its owning module's LifecyclePolicy; refs without a
+// registered module or VersionStore are skipped. Errors are best-effort
+// and retried on the next tick; per-version deletion failures are already
+// audited by pruneVersions.
 func (h *Hub) runPrunePass(ctx context.Context) {
 	for _, ref := range h.knownRefs.snapshot() {
 		if ctx.Err() != nil {

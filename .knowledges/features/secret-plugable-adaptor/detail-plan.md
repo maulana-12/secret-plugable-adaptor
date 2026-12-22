@@ -1,6 +1,6 @@
 # Detail Plan — Secret Plugable Adaptor
 
-Status: v1 (terimplementasi) · Merujuk `prd.md` di folder yang sama. Desain
+Status: v1 historis (sebagian digantikan M7 pada 2026-12-22 — lihat `DEC-20261222-163331`, `DEC-20261222-163332`, dan `docs/custom-adaptor.md` §2.8) · Merujuk `prd.md` di folder yang sama. Desain
 crypto & kapasitas (ukuran payload, RSA/AES, transition period, queue, spot,
 budget RAM) ada di `crypto-and-capacity.md`.
 
@@ -75,14 +75,8 @@ func (h *Hub) RegisterOp(o OpAdaptor) error   // peran module adaptor; duplikat 
 func (h *Hub) SetDefault(name string) error   // tidak terdaftar -> error
 func (h *Hub) Default() string
 func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in []byte) ([]byte, error)
-          // jalur konsumsi operasi bisnis: open -> OpAdaptor.Run di enclave -> wipe -> hasil
-// Operasi kripto generik BAWAAN (fungsi hub sendiri, gaya KMS):
-// BE tukar data - kunci tidak pernah keluar dari enclave.
-func (h *Hub) Encrypt(ctx context.Context, ref Ref, plaintext []byte) ([]byte, error)
-func (h *Hub) Decrypt(ctx context.Context, ref Ref, ciphertext []byte) ([]byte, error)
-func (h *Hub) Sign(ctx context.Context, ref Ref, data []byte) ([]byte, error)
-func (h *Hub) HMAC(ctx context.Context, ref Ref, data []byte) ([]byte, error)
-func (h *Hub) Verify(ctx context.Context, ref Ref, candidate []byte) (bool, error)
+          // jalur konsumsi BE lewat module adaptor: open -> OpAdaptor.Run di enclave -> wipe -> hasil
+          // termasuk pertukaran data/kripto (Encrypt/Decrypt/Sign/HMAC/Verify, dll.)
 func (h *Hub) Refresh(ctx context.Context, ref Ref) (changed bool, err error) // paksa re-pull cache
 func (h *Hub) Subscribe(ref Ref, fn func(Event)) (unsubscribe func()) // metadata saja, tanpa nilai
 func (h *Hub) Envelope(ctx context.Context, ref Ref) ([]byte, error)
@@ -166,14 +160,14 @@ yang sama — untuk cron/systemd eksternal yang tidak bisa import Go module;
 tidak ada logika kedua.
 
 **Scope: hub = penjaga + sandbox eksekusi generik.** BE tidak pernah
-menerima plaintext: konsumsi hanya lewat operasi kripto generik bawaan
-(`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`, gaya KMS) atau `Execute` —
-hub membuka enclave, menjalankan `OpAdaptor`/operasi kripto yang terdaftar,
-wipe, mengembalikan hasil jadi. Hub tidak mengenal arti operasi (buffer
-masuk/keluar opaque) dan tidak ada mekanisme (hook/telemetry) bagi kami
-untuk mengetahui apa yang dilakukan op di dalam scope. Implementasi op =
-module adaptor, dibuat pihak ketiga/BE sesuai general adaptor
-(DEC-20261216-123332) — bukan repo.
+menerima plaintext: konsumsi hanya lewat `Execute` (module adaptor /
+`OpAdaptor`), termasuk pertukaran data seperti `Encrypt`/`Decrypt`/`Sign`/
+`HMAC`/`Verify` — hub membuka enclave, menjalankan `OpAdaptor`, wipe,
+mengembalikan hasil jadi. Tidak ada operasi kripto generik bawaan hub.
+Hub tidak mengenal arti operasi (buffer masuk/keluar opaque) dan tidak ada
+mekanisme (hook/telemetry) bagi kami untuk mengetahui apa yang dilakukan op
+di dalam scope. Implementasi op = module adaptor, dibuat pihak ketiga/BE
+sesuai general adaptor (DEC-20261216-123332) — bukan repo.
 
 **Buffer publik untuk pembuat adaptor di luar module:** `secret.NewBuffer(b []byte)`
 menyalin `b` ke locked memori lalu meng-wipe `b`. Ini memungkinkan `Writer.Put`
@@ -244,11 +238,11 @@ on-demand + TTL cache; adaptor tetap valid.
 
 - `Register`/`RegisterOp` menyimpan adaptor + hasil capability detection
   (type assertion ke `Watcher`, `Versioner`, `Writer`, `Rotator`,
-  `Pruner`, `CryptoAdaptor`) sekali saja. **General adaptor, satu registry**: peran
-  ditentukan capability — peran vault minimal `Get`, peran crypto minimal
-  `WrapDEK`/`UnwrapDEK`, peran module (operation) minimal `Run`. Semua
-  implementasi dibuat pihak ketiga; repo hanya menyertakan fake adaptor +
-  `adaptortest` conformance kit.
+  `Pruner`) sekali saja. **General adaptor, satu registry**: peran
+  ditentukan capability — peran vault minimal `Get`, peran module
+  (operation/pertukaran data) minimal `Run`. Semua implementasi dibuat
+  pihak ketiga; repo hanya menyertakan fake adaptor + `adaptortest`
+  conformance kit. `CryptoAdaptor` dihapus (2026-12-22).
 - Resolusi `Ref`: `Adaptor == ""` → default; tidak ada default dan tidak
   dispesifikkan → error yang jelas (`ErrNoDefaultAdaptor`).
 - **Watcher loop** (goroutine per ref yang di-watch): channel event dari
@@ -256,7 +250,7 @@ on-demand + TTL cache; adaptor tetap valid.
   → `adaptor.Get` ciphertext → `ParseHeader` (kecuali ref break-glass) →
   `cache.put` ciphertext → fan-out Event (metadata) ke subscriber. Watcher
   tidak membuka envelope dan tidak memegang plaintext; `envelope.Open` hanya
-  terjadi saat konsumsi (`Execute`/operasi kripto).
+  terjadi saat konsumsi (`Execute`).
 - **Polling fallback**: adaptor tanpa `Watcher` tapi punya `Versioner` →
   loop interval (config, default 5m, +jitter) bandingkan versi, jalankan
   alur yang sama. Tanpa keduanya → hanya `Refresh`/TTL cache on-demand
@@ -362,9 +356,10 @@ mengikuti panduan ini (semuanya memindahkan payload **opaque ciphertext**):
 | HashiCorp Vault | SDK api, KV v2 | `Versioner`: bandingkan `metadata.version` (polling) | `Put` = tulis versi baru KV |
 | Custom vault-manager | HTTP client stdlib ke endpoint | `Watcher`: webhook push (pola server notify ada di panduan) | `Put` sesuai kontrak custom |
 
-Crypto adaptor (argon2id, KMS, RSA-wrap) mengikuti pola yang sama via
-`CryptoAdaptor` — derivasi KDF berjalan dalam Spot claim agar hormat budget
-RAM (lihat `crypto-and-capacity.md` §6–§8).
+Tidak ada crypto adaptor terpisah: semua pertukaran data/kripto (termasuk
+`Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`) ditangani module adaptor
+(`OpAdaptor`) di dalam enclave; operasi berat memakai `Claim` agar hormat
+budget RAM (lihat `crypto-and-capacity.md` §6–§8).
 
 **Conformance:** pemilik adaptor menjalankan `adaptortest.Conformance(t, a)` —
 memverifikasi semantik kontrak (Get/Put/version/notify/Pruner) tanpa kredensial

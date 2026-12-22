@@ -1,6 +1,6 @@
 # internal/envelope/envelope_test.go
 
-- imports: 0 exact, 8 lazy (5 specifiers unresolved)
+- imports: 0 exact, 12 lazy (5 specifiers unresolved)
 - `newMasterKey` (function, line 13) calls 1 linked, 7 skipped (local-receiver 5, external-callee 2)
 - `newLockedPlain` (function, line 27) calls 1 linked, 5 skipped (local-receiver 4, external-callee 1)
 - `TestSealOpen_WireFormatAndRoundTrip` (function, line 37) calls 6 linked, 20 skipped (local-receiver 13, external-callee 7)

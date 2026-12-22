@@ -7,9 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,8 +27,8 @@ var (
 
 const envelopePrefix = "spa1|"
 
-// PutRecord captures a single Put call received by FakeAdaptor, preserving the
-// exact opaque payload bytes handed over by the Hub.
+// PutRecord captures a single Put or Rotate call received by FakeAdaptor,
+// preserving the exact opaque payload bytes handed over by the Hub.
 type PutRecord struct {
 	Ref     secret.Ref
 	Version string
@@ -44,35 +42,27 @@ type versionEntry struct {
 }
 
 // FakeAdaptor is a thread-safe in-memory secret backend implementing
-// secret.Adaptor, secret.Versioner, secret.Watcher, secret.Writer,
-// secret.Rotator, and secret.Pruner. It records call counts and raw Put
-// payloads so tests can prove that only opaque spa1 ciphertext transits
-// the adaptor boundary.
+// secret.Adaptor (Get, Put, Rotate) and secret.VersionStore
+// (ListVersions, DeleteVersion). It records call counts and raw payloads
+// so tests can prove only opaque spa1 ciphertext transits the boundary.
 type FakeAdaptor struct {
-	mu           sync.RWMutex
-	name         string
-	versions     map[string][]versionEntry
-	seq          uint64
-	getCalls     int
-	getByKey     map[string]int
-	putCalls     int
-	putRecords   []PutRecord
-	versionCalls int
-	rotateCalls  int
-	watchers     map[string]map[uint64]chan secret.Event
-	nextWatchID  uint64
-	notifyOnPut  bool
-
+	mu          sync.RWMutex
+	name        string
+	versions    map[string][]versionEntry
+	seq         uint64
+	getCalls    int
+	getByKey    map[string]int
+	putCalls    int
+	putRecords  []PutRecord
+	rotateCalls int
 	listCalls   int
 	deleteCalls int
-	policy      secret.RetentionPolicy
 
-	getErr     error
-	putErr     error
-	versionErr error
-	rotateErr  error
-	listErr    error
-	deleteErr  error
+	getErr    error
+	putErr    error
+	rotateErr error
+	listErr   error
+	deleteErr error
 }
 
 // NewFakeAdaptor constructs an empty in-memory FakeAdaptor with the given registry name.
@@ -81,25 +71,15 @@ func NewFakeAdaptor(name string) *FakeAdaptor {
 		name = "fake"
 	}
 	return &FakeAdaptor{
-		name:        name,
-		versions:    make(map[string][]versionEntry),
-		getByKey:    make(map[string]int),
-		watchers:    make(map[string]map[uint64]chan secret.Event),
-		notifyOnPut: true,
+		name:     name,
+		versions: make(map[string][]versionEntry),
+		getByKey: make(map[string]int),
 	}
 }
 
 // Name implements secret.Adaptor.
 func (f *FakeAdaptor) Name() string {
 	return f.name
-}
-
-// SetNotifyOnPut controls whether Put emits metadata-only EventNotify events
-// to active Watch subscribers (enabled by default).
-func (f *FakeAdaptor) SetNotifyOnPut(enabled bool) {
-	f.mu.Lock()
-	f.notifyOnPut = enabled
-	f.mu.Unlock()
 }
 
 // SetGetError injects an error returned by subsequent Get calls (nil clears).
@@ -116,13 +96,6 @@ func (f *FakeAdaptor) SetPutError(err error) {
 	f.mu.Unlock()
 }
 
-// SetVersionError injects an error returned by subsequent Version calls (nil clears).
-func (f *FakeAdaptor) SetVersionError(err error) {
-	f.mu.Lock()
-	f.versionErr = err
-	f.mu.Unlock()
-}
-
 // SetRotateError injects an error returned by subsequent Rotate calls (nil clears).
 func (f *FakeAdaptor) SetRotateError(err error) {
 	f.mu.Lock()
@@ -130,33 +103,28 @@ func (f *FakeAdaptor) SetRotateError(err error) {
 	f.mu.Unlock()
 }
 
-// SetListVersionsError injects an error returned by subsequent ListVersions
-// calls (nil clears).
+// SetListVersionsError injects an error returned by subsequent ListVersions calls (nil clears).
 func (f *FakeAdaptor) SetListVersionsError(err error) {
 	f.mu.Lock()
 	f.listErr = err
 	f.mu.Unlock()
 }
 
-// SetDeleteVersionError injects an error returned by subsequent DeleteVersion
-// calls (nil clears).
+// SetDeleteVersionError injects an error returned by subsequent DeleteVersion calls (nil clears).
 func (f *FakeAdaptor) SetDeleteVersionError(err error) {
 	f.mu.Lock()
 	f.deleteErr = err
 	f.mu.Unlock()
 }
 
-// SetRetentionPolicy configures the module-declared RetentionPolicy returned
-// by RetentionPolicy. Zero policy (the default) disables Hub pruning.
-func (f *FakeAdaptor) SetRetentionPolicy(policy secret.RetentionPolicy) {
-	f.mu.Lock()
-	f.policy = policy
-	f.mu.Unlock()
+// Seed stores payload under key with an explicit or auto-generated version string
+// without incrementing Put/Rotate call metrics. Returns the assigned version string.
+func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
+	return f.SeedAt(key, version, payload, time.Now().UTC())
 }
 
-// Seed stores payload under key with an explicit or auto-generated version string
-// without incrementing Put call metrics. Returns the assigned version string.
-func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
+// SeedAt stores payload under key with an explicit version and CreatedAt timestamp.
+func (f *FakeAdaptor) SeedAt(key, version string, payload []byte, createdAt time.Time) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -166,25 +134,10 @@ func (f *FakeAdaptor) Seed(key, version string, payload []byte) string {
 	}
 	f.versions[key] = append(f.versions[key], versionEntry{
 		version:   version,
-		createdAt: time.Now().UTC(),
+		createdAt: createdAt,
 		payload:   bytes.Clone(payload),
 	})
 	return version
-}
-
-// EmitEvent broadcasts a metadata-only secret.Event to all active Watch
-// subscribers registered for ev.Ref.Key. Sends happen under f.mu so they
-// can never race a stop()-close of a watcher channel.
-func (f *FakeAdaptor) EmitEvent(ev secret.Event) {
-	f.mu.Lock()
-	subs := f.snapshotWatchersLocked(ev.Ref.Key)
-	for _, ch := range subs {
-		select {
-		case ch <- ev:
-		default:
-		}
-	}
-	f.mu.Unlock()
 }
 
 // Get implements secret.Adaptor, returning a defensive copy of the stored
@@ -208,7 +161,7 @@ func (f *FakeAdaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 
 	entries := f.versions[ref.Key]
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("%w: key %q", ErrSecretNotFound, ref.Key)
+		return nil, fmt.Errorf("%w: %w: key %q", secret.ErrSecretNotFound, ErrSecretNotFound, ref.Key)
 	}
 
 	if ref.Version == "" {
@@ -224,8 +177,8 @@ func (f *FakeAdaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	return nil, fmt.Errorf("%w: key %q version %q", ErrVersionNotFound, ref.Key, ref.Version)
 }
 
-// Put implements secret.Writer, reading the sealed payload from value via
-// scoped Reveal and appending a new version to the in-memory store.
+// Put implements secret.Adaptor, reading the Hub-sealed payload from value
+// via scoped Reveal and storing it for initial creation.
 func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -245,15 +198,11 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 	}
 
 	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.putCalls++
 	if f.putErr != nil {
-		f.mu.Unlock()
 		return fmt.Errorf("%w: %w", f.putErr, ErrSimulatedFailure)
-	}
-
-	var oldVer string
-	if existing := f.versions[ref.Key]; len(existing) > 0 {
-		oldVer = existing[len(existing)-1].version
 	}
 
 	ver := ref.Version
@@ -272,175 +221,54 @@ func (f *FakeAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buf
 		Version: ver,
 		Payload: bytes.Clone(copied),
 	})
-
-	var subs []chan secret.Event
-	if f.notifyOnPut {
-		subs = f.snapshotWatchersLocked(ref.Key)
-	}
-
-	if len(subs) > 0 {
-		ev := secret.Event{
-			Ref: secret.Ref{
-				Adaptor: f.name,
-				Key:     ref.Key,
-				Version: ver,
-			},
-			OldVersion: oldVer,
-			NewVersion: ver,
-			Reason:     secret.EventNotify,
-		}
-		// Send while holding f.mu: stop() closes channels under the same
-		// lock, so a send can never race a close (send on closed channel).
-		for _, ch := range subs {
-			select {
-			case ch <- ev:
-			default:
-			}
-		}
-	}
-	f.mu.Unlock()
 	return nil
 }
 
-// Version implements secret.Versioner, returning the latest version identifier
-// stored for ref.Key.
-func (f *FakeAdaptor) Version(ctx context.Context, ref secret.Ref) (string, error) {
+// Rotate implements secret.Adaptor, storing the Hub-sealed replacement
+// ciphertext as a new version and returning the new version identifier.
+func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref, value *secret.Buffer) (string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+	}
+	if value == nil || value.IsDestroyed() {
+		return "", secret.ErrBufferDestroyed
+	}
+
+	var copied []byte
+	if err := value.Reveal(func(raw []byte) error {
+		copied = bytes.Clone(raw)
+		return nil
+	}); err != nil {
+		return "", err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.versionCalls++
-	if f.versionErr != nil {
-		return "", fmt.Errorf("%w: %w", f.versionErr, ErrSimulatedFailure)
-	}
-
-	entries := f.versions[ref.Key]
-	if len(entries) == 0 {
-		return "", fmt.Errorf("%w: key %q", ErrSecretNotFound, ref.Key)
-	}
-	return entries[len(entries)-1].version, nil
-}
-
-// Watch implements secret.Watcher, streaming metadata-only rotation events for
-// ref.Key until stop is called or ctx is cancelled.
-func (f *FakeAdaptor) Watch(ctx context.Context, ref secret.Ref) (events <-chan secret.Event, stop func() error, err error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	ch := make(chan secret.Event, 16)
-
-	f.mu.Lock()
-	f.nextWatchID++
-	id := f.nextWatchID
-	if f.watchers[ref.Key] == nil {
-		f.watchers[ref.Key] = make(map[uint64]chan secret.Event)
-	}
-	f.watchers[ref.Key][id] = ch
-	f.mu.Unlock()
-
-	var once sync.Once
-	stopFn := func() error {
-		once.Do(func() {
-			f.mu.Lock()
-			if keySubs, ok := f.watchers[ref.Key]; ok {
-				delete(keySubs, id)
-				if len(keySubs) == 0 {
-					delete(f.watchers, ref.Key)
-				}
-			}
-			f.mu.Unlock()
-			close(ch)
-		})
-		return nil
-	}
-
-	if ctx != nil {
-		go func() {
-			<-ctx.Done()
-			_ = stopFn()
-		}()
-	}
-
-	return ch, stopFn, nil
-}
-
-// Rotate implements secret.Rotator, simulating backend-managed secret rotation
-// by generating a fresh opaque version and notifying active watchers.
-func (f *FakeAdaptor) Rotate(ctx context.Context, ref secret.Ref) (string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-	}
-
-	var rnd [24]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return "", fmt.Errorf("adaptortest: rand rotate: %w", err)
-	}
-	opaque := []byte(base64.RawURLEncoding.EncodeToString(rnd[:]))
-
-	f.mu.Lock()
 	f.rotateCalls++
 	if f.rotateErr != nil {
-		f.mu.Unlock()
 		return "", fmt.Errorf("%w: %w", f.rotateErr, ErrSimulatedFailure)
 	}
 
-	var oldVer string
-	if existing := f.versions[ref.Key]; len(existing) > 0 {
-		oldVer = existing[len(existing)-1].version
-	}
 	f.seq++
 	newVer := "v" + strconv.FormatUint(f.seq, 10)
 	f.versions[ref.Key] = append(f.versions[ref.Key], versionEntry{
 		version:   newVer,
 		createdAt: time.Now().UTC(),
-		payload:   opaque,
+		payload:   copied,
 	})
-	subs := f.snapshotWatchersLocked(ref.Key)
-
-	if len(subs) > 0 {
-		ev := secret.Event{
-			Ref: secret.Ref{
-				Adaptor: f.name,
-				Key:     ref.Key,
-				Version: newVer,
-			},
-			OldVersion: oldVer,
-			NewVersion: newVer,
-			Reason:     secret.EventNotify,
-		}
-		// Send while holding f.mu so a send can never race a stop()-close.
-		for _, ch := range subs {
-			select {
-			case ch <- ev:
-			default:
-			}
-		}
-	}
-	f.mu.Unlock()
+	f.putRecords = append(f.putRecords, PutRecord{
+		Ref:     ref,
+		Version: newVer,
+		Payload: bytes.Clone(copied),
+	})
 	return newVer, nil
 }
 
-// RetentionPolicy implements secret.Pruner, returning the policy this module
-// adaptor declares for Hub-enforced version retention.
-func (f *FakeAdaptor) RetentionPolicy() secret.RetentionPolicy {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.policy
-}
-
-// ListVersions implements secret.Pruner, reporting the stored versions for
-// ref.Key oldest first and newest last, with the recorded creation time. An
-// absent key returns an error and a nil slice.
+// ListVersions implements secret.VersionStore, reporting the stored
+// versions for ref.Key oldest first and newest last.
 func (f *FakeAdaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secret.VersionInfo, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -458,7 +286,7 @@ func (f *FakeAdaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secre
 
 	entries := f.versions[ref.Key]
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("%w: key %q", ErrSecretNotFound, ref.Key)
+		return nil, fmt.Errorf("%w: %w: key %q", secret.ErrSecretNotFound, ErrSecretNotFound, ref.Key)
 	}
 	out := make([]secret.VersionInfo, 0, len(entries))
 	for _, e := range entries {
@@ -467,8 +295,7 @@ func (f *FakeAdaptor) ListVersions(ctx context.Context, ref secret.Ref) ([]secre
 	return out, nil
 }
 
-// DeleteVersion implements secret.Pruner, removing one stored version.
-// Deleting an absent version fails without side effects.
+// DeleteVersion implements secret.VersionStore, removing one stored version.
 func (f *FakeAdaptor) DeleteVersion(ctx context.Context, ref secret.Ref, version string) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -508,18 +335,6 @@ func (f *FakeAdaptor) DeleteVersionCalls() int {
 	return f.deleteCalls
 }
 
-func (f *FakeAdaptor) snapshotWatchersLocked(key string) []chan secret.Event {
-	keySubs := f.watchers[key]
-	if len(keySubs) == 0 {
-		return nil
-	}
-	out := make([]chan secret.Event, 0, len(keySubs))
-	for _, ch := range keySubs {
-		out = append(out, ch)
-	}
-	return out
-}
-
 // GetCalls returns total Get invocations across all keys.
 func (f *FakeAdaptor) GetCalls() int {
 	f.mu.RLock()
@@ -541,13 +356,6 @@ func (f *FakeAdaptor) PutCalls() int {
 	return f.putCalls
 }
 
-// VersionCalls returns total Version invocations.
-func (f *FakeAdaptor) VersionCalls() int {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.versionCalls
-}
-
 // RotateCalls returns total Rotate invocations.
 func (f *FakeAdaptor) RotateCalls() int {
 	f.mu.RLock()
@@ -555,7 +363,7 @@ func (f *FakeAdaptor) RotateCalls() int {
 	return f.rotateCalls
 }
 
-// PutRecords returns defensive copies of all recorded Put calls.
+// PutRecords returns defensive copies of all recorded Put/Rotate calls.
 func (f *FakeAdaptor) PutRecords() []PutRecord {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -571,7 +379,7 @@ func (f *FakeAdaptor) PutRecords() []PutRecord {
 	return out
 }
 
-// PutPayloads returns all raw payloads written via Put for key (or all keys when empty).
+// PutPayloads returns all raw payloads written via Put/Rotate for key (or all keys when empty).
 func (f *FakeAdaptor) PutPayloads(key string) [][]byte {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -586,8 +394,8 @@ func (f *FakeAdaptor) PutPayloads(key string) [][]byte {
 	return out
 }
 
-// AllPutPayloadsAreEnvelopes reports whether at least one Put occurred for key
-// (or globally when key == "") and every recorded Put payload begins with "spa1|".
+// AllPutPayloadsAreEnvelopes reports whether at least one Put/Rotate occurred for key
+// (or globally when key == "") and every recorded payload begins with "spa1|".
 func (f *FakeAdaptor) AllPutPayloadsAreEnvelopes(key string) bool {
 	payloads := f.PutPayloads(key)
 	if len(payloads) == 0 {
@@ -615,24 +423,26 @@ func (f *FakeAdaptor) LatestRaw(key string) (payload []byte, version string, ok 
 	return bytes.Clone(latest.payload), latest.version, true
 }
 
-// ReadOnlyAdaptor wraps any secret.Adaptor and exposes strictly the 2 required
-// read-only methods (Name and Get), hiding optional capabilities from type
-// assertions during capability-detection tests.
-type ReadOnlyAdaptor struct {
+// CoreAdaptor wraps any secret.Adaptor and exposes strictly the 4 required
+// vault methods (Name, Get, Put, Rotate), hiding optional VersionStore.
+type CoreAdaptor struct {
 	inner secret.Adaptor
 }
 
-// NewReadOnlyAdaptor returns a minimal 2-method read-only adaptor wrapper.
-func NewReadOnlyAdaptor(inner secret.Adaptor) *ReadOnlyAdaptor {
-	return &ReadOnlyAdaptor{inner: inner}
+// NewCoreAdaptor returns a minimal 4-method vault adaptor wrapper.
+func NewCoreAdaptor(inner secret.Adaptor) *CoreAdaptor {
+	return &CoreAdaptor{inner: inner}
 }
 
-// Name implements secret.Adaptor.
-func (r *ReadOnlyAdaptor) Name() string { return r.inner.Name() }
-
-// Get implements secret.Adaptor.
-func (r *ReadOnlyAdaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
+func (r *CoreAdaptor) Name() string { return r.inner.Name() }
+func (r *CoreAdaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, error) {
 	return r.inner.Get(ctx, ref)
+}
+func (r *CoreAdaptor) Put(ctx context.Context, ref secret.Ref, value *secret.Buffer) error {
+	return r.inner.Put(ctx, ref, value)
+}
+func (r *CoreAdaptor) Rotate(ctx context.Context, ref secret.Ref, value *secret.Buffer) (string, error) {
+	return r.inner.Rotate(ctx, ref, value)
 }
 
 // FakeOpAdaptor is a test module adaptor implementing secret.OpAdaptor.
@@ -640,6 +450,9 @@ func (r *ReadOnlyAdaptor) Get(ctx context.Context, ref secret.Ref) ([]byte, erro
 // locked secret key, returning a finished result without exposing plaintext.
 type FakeOpAdaptor struct {
 	name            string
+	ref             secret.Ref
+	spec            secret.SecretSpec
+	lifecycle       secret.LifecyclePolicy
 	fn              func(ctx context.Context, plain []byte, in []byte) ([]byte, error)
 	RecordPlaintext bool
 
@@ -649,22 +462,57 @@ type FakeOpAdaptor struct {
 	lastPlaintext []byte
 }
 
-// NewFakeOpAdaptor constructs a FakeOpAdaptor. When fn is nil, a default
-// HMAC-SHA256(plain, in) operation is used.
+// NewFakeOpAdaptor constructs a FakeOpAdaptor with default Ref, SecretSpec,
+// and LifecyclePolicy. When fn is nil, HMAC-SHA256(plain, in) is used.
 func NewFakeOpAdaptor(name string, fn func(ctx context.Context, plain []byte, in []byte) ([]byte, error)) *FakeOpAdaptor {
 	if name == "" {
 		name = "fake-hmac"
 	}
 	return &FakeOpAdaptor{
 		name: name,
-		fn:   fn,
+		ref:  secret.Ref{Key: "fake/" + name},
+		spec: secret.SecretSpec{
+			EntropyBits: 256,
+			Format:      secret.SecretFormatRaw,
+		},
+		lifecycle: secret.LifecyclePolicy{
+			MaxKeep:  2,
+			TTL:      24 * time.Hour,
+			GraceTTL: time.Hour,
+		},
+		fn: fn,
 	}
 }
 
-// Name implements secret.OpAdaptor.
-func (o *FakeOpAdaptor) Name() string {
-	return o.name
+// SetRef overrides the module's owned Ref.
+func (o *FakeOpAdaptor) SetRef(ref secret.Ref) *FakeOpAdaptor {
+	o.ref = ref
+	return o
 }
+
+// SetSecretSpec overrides the module's required SecretSpec.
+func (o *FakeOpAdaptor) SetSecretSpec(spec secret.SecretSpec) *FakeOpAdaptor {
+	o.spec = spec
+	return o
+}
+
+// SetLifecycle overrides the module's required LifecyclePolicy.
+func (o *FakeOpAdaptor) SetLifecycle(p secret.LifecyclePolicy) *FakeOpAdaptor {
+	o.lifecycle = p
+	return o
+}
+
+// Name implements secret.OpAdaptor.
+func (o *FakeOpAdaptor) Name() string { return o.name }
+
+// Ref implements secret.OpAdaptor.
+func (o *FakeOpAdaptor) Ref() secret.Ref { return o.ref }
+
+// SecretSpec implements secret.OpAdaptor.
+func (o *FakeOpAdaptor) SecretSpec() secret.SecretSpec { return o.spec }
+
+// Lifecycle implements secret.OpAdaptor.
+func (o *FakeOpAdaptor) Lifecycle() secret.LifecyclePolicy { return o.lifecycle }
 
 // Run implements secret.OpAdaptor, consuming plain via scoped Reveal.
 func (o *FakeOpAdaptor) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {

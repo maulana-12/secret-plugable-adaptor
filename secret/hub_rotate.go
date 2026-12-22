@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/maulana-12/secret-plugable-adaptor/internal/envelope"
 	"github.com/maulana-12/secret-plugable-adaptor/internal/locked"
@@ -17,16 +18,11 @@ import (
 // produced by DefaultGenerator before base64url encoding.
 const defaultGeneratedEntropyBytes = 32
 
-// ErrWriterNotSupported is returned when Rotate or Relay targets an adaptor
-// that does not implement the optional Writer capability.
-var ErrWriterNotSupported = errors.New("secret: adaptor does not implement Writer")
-
-// validateSecretSpec validates a module adaptor's declared SecretSpec. The
-// zero value means "undeclared" and is valid; any declared spec must be
-// explicit and well-formed (fail-closed).
+// validateSecretSpec validates a module adaptor's declared SecretSpec.
+// Zero values are rejected when a spec is required by RegisterOp.
 func validateSecretSpec(spec SecretSpec) error {
 	if spec.isZero() {
-		return nil
+		return fmt.Errorf("%w: empty secret spec", ErrInvalidSecretSpec)
 	}
 	if spec.EntropyBits <= 0 {
 		return fmt.Errorf("%w: EntropyBits must be > 0, got %d", ErrInvalidSecretSpec, spec.EntropyBits)
@@ -42,9 +38,7 @@ func validateSecretSpec(spec SecretSpec) error {
 	}
 }
 
-// secretEncodedLen returns the stored byte length for a spec's entropy. It is
-// computed in int64 because EntropyBits fits in int and hex/base64url expand
-// the raw byte count.
+// secretEncodedLen returns the stored byte length for a spec's entropy.
 func secretEncodedLen(bits int, format SecretFormat) int64 {
 	rawBytes := int64(bits) / 8
 	switch format {
@@ -92,13 +86,8 @@ func generatorForSpec(spec SecretSpec) Generator {
 	}
 }
 
-// GeneratorForSpec returns a Generator producing entropy matching spec. The
-// zero spec is rejected: callers without a declared requirement should use
-// DefaultGenerator or pass nil to Rotate.
+// GeneratorForSpec returns a Generator producing entropy matching spec.
 func GeneratorForSpec(spec SecretSpec) (Generator, error) {
-	if spec.isZero() {
-		return nil, fmt.Errorf("%w: empty secret spec", ErrInvalidSecretSpec)
-	}
 	if err := validateSecretSpec(spec); err != nil {
 		return nil, err
 	}
@@ -118,12 +107,10 @@ func DefaultGenerator() Generator {
 type writeTarget struct {
 	name    string
 	adaptor Adaptor
-	writer  Writer
 }
 
-// resolveTargetNames resolves the deduplicated adaptor target names shared
-// by Rotate and Prune. When targets is empty, it falls back to ref.Adaptor
-// or the Hub's configured default adaptor.
+// resolveTargetNames resolves deduplicated vault adaptor target names.
+// When targets is empty, it falls back to ref.Adaptor or the Hub default.
 func (h *Hub) resolveTargetNames(ref Ref, targets []string) ([]string, error) {
 	var names []string
 	if len(targets) == 0 {
@@ -152,9 +139,6 @@ func (h *Hub) resolveTargetNames(ref Ref, targets []string) ([]string, error) {
 	return names, nil
 }
 
-// resolveWriteTargets resolves the deduplicated list of Writer-capable
-// adaptors for Rotate. When targets is empty, it falls back to ref.Adaptor
-// or the Hub's configured default adaptor.
 func (h *Hub) resolveWriteTargets(ref Ref, targets []string) ([]writeTarget, error) {
 	names, err := h.resolveTargetNames(ref, targets)
 	if err != nil {
@@ -166,44 +150,105 @@ func (h *Hub) resolveWriteTargets(ref Ref, targets []string) ([]writeTarget, err
 		if err != nil {
 			return nil, err
 		}
-		cs, ok := h.reg.capabilitiesFor(name)
-		if !ok || cs.writer == nil {
-			return nil, fmt.Errorf("%w: %q", ErrWriterNotSupported, name)
-		}
 		resolved = append(resolved, writeTarget{
 			name:    name,
 			adaptor: a,
-			writer:  cs.writer,
 		})
 	}
 	return resolved, nil
 }
 
-// sealNewPlaintext seals a locked plaintext Buffer under the Hub's configured
-// KeyProvider with canonical AAD = ref.Key, returning the spa1 ciphertext blob
-// and keyID. The master key buffer is destroyed immediately after sealing.
+// hasExistingSecret reports whether targetRef already exists in adaptor.
+// Only ErrSecretNotFound (or an empty VersionStore list with nil error)
+// returns (false, nil); all other errors fail closed so operational
+// failures never misroute Rotate to Put.
+func (h *Hub) hasExistingSecret(ctx context.Context, targetRef Ref, name string, adaptor Adaptor) (bool, error) {
+	lookupRef := Ref{Adaptor: name, Key: targetRef.Key}
+	if cs, ok := h.reg.capabilitiesFor(name); ok && cs.versionStore != nil {
+		infos, err := cs.versionStore.ListVersions(ctx, lookupRef)
+		if err != nil {
+			if errors.Is(err, ErrSecretNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("secret: %s: list versions: %w", formatRef(lookupRef), err)
+		}
+		return len(infos) > 0, nil
+	}
+	_, err := adaptor.Get(ctx, lookupRef)
+	if err != nil {
+		if errors.Is(err, ErrSecretNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(lookupRef), name, err)
+	}
+	return true, nil
+}
+
+// writeSealed chooses Put for initial creation or Rotate for replacing an
+// existing secret version. The Hub always owns generation and sealing.
+func (h *Hub) writeSealed(ctx context.Context, targetRef Ref, name string, adaptor Adaptor, putBuf *Buffer, isInitial bool) (string, error) {
+	if isInitial {
+		if err := adaptor.Put(ctx, targetRef, putBuf); err != nil {
+			return "", fmt.Errorf("secret: %s: adaptor %q Put: %w", formatRef(targetRef), name, err)
+		}
+		newVersion := targetRef.Version
+		if cs, ok := h.reg.capabilitiesFor(name); ok && cs.versionStore != nil {
+			if infos, verr := cs.versionStore.ListVersions(ctx, Ref{Adaptor: name, Key: targetRef.Key}); verr == nil && len(infos) > 0 {
+				newVersion = infos[len(infos)-1].ID
+			}
+		}
+		return newVersion, nil
+	}
+	newVersion, err := adaptor.Rotate(ctx, targetRef, putBuf)
+	if err != nil {
+		return "", fmt.Errorf("secret: %s: adaptor %q Rotate: %w", formatRef(targetRef), name, err)
+	}
+	if newVersion == "" {
+		newVersion = targetRef.Version
+	}
+	return newVersion, nil
+}
+
+// sealNewPlaintext seals a locked plaintext Buffer under the active primary
+// key (the keyring once initialized by Rewrap, otherwise KeyProvider) with
+// canonical AAD = ref.Key, returning the spa1 ciphertext blob and keyID.
 func (h *Hub) sealNewPlaintext(plain *Buffer, ref Ref) ([]byte, string, error) {
 	if plain == nil || plain.IsDestroyed() {
 		return nil, "", ErrBufferDestroyed
 	}
-	p := h.cfg.keyProvider
-	if p == nil {
-		return nil, "", fmt.Errorf("%w: no key provider configured", ErrKeyNotFound)
-	}
-	keyID := p.KeyID()
-	masterBuf, err := p.Load(context.Background())
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: provider %q: %w", ErrKeyNotFound, keyID, err)
-	}
-	if masterBuf == nil {
-		return nil, "", fmt.Errorf("%w: provider %q returned nil buffer", ErrKeyNotFound, keyID)
-	}
-	defer func() { _ = masterBuf.Destroy() }()
+	var keyID string
+	var masterLocked *locked.Buffer
 
-	masterLocked := masterBuf.unwrapLocked()
-	if masterLocked == nil {
-		return nil, "", ErrBufferDestroyed
+	h.mu.RLock()
+	ring := h.ring
+	h.mu.RUnlock()
+	if ring != nil {
+		var err error
+		keyID, masterLocked, err = ring.primaryClone()
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: keyring primary: %w", ErrKeyNotFound, err)
+		}
+		defer func() { _ = masterLocked.Destroy() }()
+	} else {
+		p := h.cfg.keyProvider
+		if p == nil {
+			return nil, "", fmt.Errorf("%w: no key provider configured", ErrKeyNotFound)
+		}
+		keyID = p.KeyID()
+		masterBuf, err := p.Load(context.Background())
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: provider %q: %w", ErrKeyNotFound, keyID, err)
+		}
+		if masterBuf == nil {
+			return nil, "", fmt.Errorf("%w: provider %q returned nil buffer", ErrKeyNotFound, keyID)
+		}
+		defer func() { _ = masterBuf.Destroy() }()
+		masterLocked = masterBuf.unwrapLocked()
+		if masterLocked == nil {
+			return nil, "", ErrBufferDestroyed
+		}
 	}
+
 	plainLocked := plain.unwrapLocked()
 	if plainLocked == nil {
 		return nil, "", ErrBufferDestroyed
@@ -222,96 +267,160 @@ func (h *Hub) sealNewPlaintext(plain *Buffer, ref Ref) ([]byte, string, error) {
 	return blob, keyID, nil
 }
 
-// resolveModuleSecretSpec combines the SecretSpecs declared by the named
-// module adaptors. Undeclared (zero) specs are skipped; when several declared
-// specs are compatible the maximum entropy requirement wins, while conflicting
-// formats fail closed with ErrSecretSpecConflict. The bool reports whether any
-// module declared a spec.
-func (h *Hub) resolveModuleSecretSpec(opNames []string) (SecretSpec, bool, error) {
-	var combined SecretSpec
-	declared := false
-	for _, name := range opNames {
-		spec, err := h.reg.opSecretSpec(name)
-		if err != nil {
-			return SecretSpec{}, false, err
-		}
-		if spec.isZero() {
-			continue
-		}
-		if !declared {
-			combined = spec
-			declared = true
-			continue
-		}
-		if spec.Format != combined.Format {
-			return SecretSpec{}, false, fmt.Errorf("%w: formats %q and %q", ErrSecretSpecConflict, combined.Format, spec.Format)
-		}
-		if spec.EntropyBits > combined.EntropyBits {
-			combined.EntropyBits = spec.EntropyBits
-		}
-	}
-	return combined, declared, nil
-}
-
-// RotateFor generates a fresh secret matching the SecretSpec declared by the
-// named module adaptor (when it implements SecretSpecProvider; otherwise the
-// Hub default is used), then seals, fans out to the target Writers, updates the
-// ciphertext cache, and emits metadata-only EventRotatePush notifications like
-// Rotate. Unknown module names fail closed with ErrOpNotFound.
-func (h *Hub) RotateFor(ctx context.Context, ref Ref, opName string, targets ...string) error {
-	return h.RotateForOps(ctx, ref, []string{opName}, targets...)
-}
-
-// RotateForOps is RotateFor resolved against several module adaptors that may
-// consume the same secret: compatible declared specs compose by taking the
-// maximum EntropyBits, and differing formats fail closed with
-// ErrSecretSpecConflict. An empty list uses the Hub default generator.
-func (h *Hub) RotateForOps(ctx context.Context, ref Ref, opNames []string, targets ...string) error {
+// RotateFor generates a fresh secret matching the SecretSpec declared by
+// the named module adaptor, seals it into an spa1 envelope bound to that
+// module's exclusive Ref.Key, writes it via Put (initial) or Rotate
+// (replacement), updates the ciphertext cache, emits EventRotatePush, and
+// enforces the module's LifecyclePolicy retention rules. Targets owned by
+// a different registered module fail closed with ErrDuplicateModuleRef.
+func (h *Hub) RotateFor(ctx context.Context, opName string, targets ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := h.closedErr(); err != nil {
 		return err
 	}
-	spec, declared, err := h.resolveModuleSecretSpec(opNames)
+	entry, err := h.reg.resolveOp(opName)
 	if err != nil {
 		return err
 	}
-	if !declared {
-		return h.rotate(ctx, ref, nil, targets...)
+	if required := secretEncodedLen(entry.spec.EntropyBits, entry.spec.Format); required > int64(h.cfg.maxPayload) {
+		return fmt.Errorf("secret: %s: %w: declared secret requires %d bytes > max %d", formatRef(entry.ref), ErrPayloadTooLarge, required, h.cfg.maxPayload)
 	}
-	if err := validateSecretSpec(spec); err != nil {
-		return err
-	}
-	if required := secretEncodedLen(spec.EntropyBits, spec.Format); required > int64(h.cfg.maxPayload) {
-		return fmt.Errorf("secret: %s: %w: declared secret requires %d bytes > max %d", formatRef(ref), ErrPayloadTooLarge, required, h.cfg.maxPayload)
-	}
-	return h.rotate(ctx, ref, generatorForSpec(spec), targets...)
+	return h.rotate(ctx, entry.ref, generatorForSpec(entry.spec), nil, entry.name, targets...)
 }
 
-// Rotate generates a fresh secret value inside locked RAM via gen (defaulting to
-// DefaultGenerator when nil), seals it into an spa1 envelope bound to ref.Key
-// (unless ref has explicit break-glass Plaintext policy), fans out Writer.Put
-// to every target adaptor, updates the ciphertext cache, and emits metadata-only
-// EventRotatePush notifications to subscribers.
+// Rotate generates a fresh secret value inside locked RAM via gen
+// (defaulting to DefaultGenerator when nil), seals it into an spa1
+// envelope bound to ref.Key, writes to every target adaptor (Put for
+// initial creation, Rotate for replacement), updates the ciphertext
+// cache, emits metadata-only EventRotatePush notifications, and enforces
+// any registered module LifecyclePolicy for ref. Targets owned by a
+// registered module fail closed with ErrDuplicateModuleRef (use RotateFor
+// so the module's SecretSpec is always enforced).
 func (h *Hub) Rotate(ctx context.Context, ref Ref, gen Generator, targets ...string) error {
-	return h.rotate(ctx, ref, gen, targets...)
+	return h.rotate(ctx, ref, gen, nil, "", targets...)
 }
 
-func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, targets ...string) error {
+// RotateNotify is the Hub's cron/in-process lifecycle trigger. It is not
+// a notification broadcaster to BE: it checks every registered module
+// adaptor with TTL > 0 against its vault VersionStore, rotates expired
+// secrets (or initializes absent ones via Put only on ErrSecretNotFound or
+// an empty list) using Hub-owned generation and sealing matching the
+// module's SecretSpec, and enforces MaxKeep / GraceTTL pruning.
+func (h *Hub) RotateNotify(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := h.closedErr(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(ref.Key) == "" {
-		return fmt.Errorf("secret: rotate requires a non-empty ref.Key: %w", envelope.ErrInvalidSecretKey)
+
+	entries := h.reg.listOps()
+	now := time.Now()
+	var errs []error
+
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if entry.lifecycle.TTL == 0 {
+			continue
+		}
+
+		adaptor, err := h.reg.resolve(entry.ref)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("secret: op %q: %w", entry.name, err))
+			continue
+		}
+		name := adaptor.Name()
+		targetRef := Ref{Adaptor: name, Key: entry.ref.Key}
+
+		cs, ok := h.reg.capabilitiesFor(name)
+		if !ok || cs.versionStore == nil {
+			err := fmt.Errorf("secret: op %q (%s): %w", entry.name, formatRef(targetRef), ErrVersionStoreNotSupported)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, "", AuditOutcomeFailure, err))
+			errs = append(errs, err)
+			continue
+		}
+
+		infos, listErr := cs.versionStore.ListVersions(ctx, targetRef)
+		if listErr != nil && !errors.Is(listErr, ErrSecretNotFound) {
+			err := fmt.Errorf("secret: op %q (%s): list versions: %w", entry.name, formatRef(targetRef), listErr)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, "", AuditOutcomeFailure, err))
+			errs = append(errs, err)
+			continue
+		}
+		if errors.Is(listErr, ErrSecretNotFound) || len(infos) == 0 {
+			if required := secretEncodedLen(entry.spec.EntropyBits, entry.spec.Format); required > int64(h.cfg.maxPayload) {
+				errs = append(errs, fmt.Errorf("secret: op %q (%s): %w: declared secret requires %d bytes > max %d", entry.name, formatRef(targetRef), ErrPayloadTooLarge, required, h.cfg.maxPayload))
+				continue
+			}
+			isInitial := true
+			if err := h.rotate(ctx, targetRef, generatorForSpec(entry.spec), &isInitial, entry.name, name); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+
+		if err := validateVersionOrder(infos); err != nil {
+			err = fmt.Errorf("secret: op %q (%s): %w", entry.name, formatRef(targetRef), err)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, "", AuditOutcomeFailure, err))
+			errs = append(errs, err)
+			continue
+		}
+
+		latest := infos[len(infos)-1]
+		if latest.CreatedAt.IsZero() {
+			err := fmt.Errorf("secret: op %q (%s): %w (version %q)", entry.name, formatRef(targetRef), ErrUnknownVersionAge, latest.ID)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, "", AuditOutcomeFailure, err))
+			errs = append(errs, err)
+			continue
+		}
+
+		if now.Sub(latest.CreatedAt) > entry.lifecycle.TTL {
+			if required := secretEncodedLen(entry.spec.EntropyBits, entry.spec.Format); required > int64(h.cfg.maxPayload) {
+				errs = append(errs, fmt.Errorf("secret: op %q (%s): %w: declared secret requires %d bytes > max %d", entry.name, formatRef(targetRef), ErrPayloadTooLarge, required, h.cfg.maxPayload))
+				continue
+			}
+			isInitial := false
+			if err := h.rotate(ctx, targetRef, generatorForSpec(entry.spec), &isInitial, entry.name, name); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+
+		if err := h.enforceRetention(ctx, targetRef, name); err != nil {
+			errs = append(errs, err)
+		}
 	}
+
+	return errors.Join(errs...)
+}
+
+func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *bool, ownerOpName string, targets ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.closedErr(); err != nil {
+		return err
+	}
+	canonKey, err := envelope.CanonicalKey(ref.Key)
+	if err != nil {
+		return fmt.Errorf("secret: rotate requires a valid ref.Key: %w", err)
+	}
+	ref.Key = canonKey
 
 	writeTargets, err := h.resolveWriteTargets(ref, targets)
 	if err != nil {
 		return err
+	}
+	// Enforce exclusive module Ref ownership and SecretSpec across targets.
+	for _, wt := range writeTargets {
+		if owner, owned := h.reg.resolveOpByRef(Ref{Adaptor: wt.name, Key: canonKey}); owned && owner.name != ownerOpName {
+			return fmt.Errorf("%w: target %s is owned by module %q (use RotateFor)", ErrDuplicateModuleRef, formatRef(Ref{Adaptor: wt.name, Key: canonKey}), owner.name)
+		}
 	}
 
 	if gen == nil {
@@ -330,74 +439,46 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, targets ...str
 		return fmt.Errorf("secret: %s: %w (%d > %d)", formatRef(ref), ErrPayloadTooLarge, plain.Len(), h.cfg.maxPayload)
 	}
 
-	// Precompute sealed envelope if at least one target requires envelope sealing.
-	needSeal := false
-	for _, wt := range writeTargets {
-		if !h.isPlaintextRef(wt.name, ref) {
-			needSeal = true
-			break
-		}
-	}
-
-	var sealedBlob []byte
-	var sealedKeyID string
-	if needSeal {
-		sealedBlob, sealedKeyID, err = h.sealNewPlaintext(plain, ref)
-		if err != nil {
-			return err
-		}
+	sealedBlob, sealedKeyID, err := h.sealNewPlaintext(plain, ref)
+	if err != nil {
+		return err
 	}
 
 	var putErrs []error
 	for _, wt := range writeTargets {
 		targetRef := Ref{
 			Adaptor: wt.name,
-			Key:     ref.Key,
+			Key:     canonKey,
 			Version: ref.Version,
 		}
-		breakGlass := h.isPlaintextRef(wt.name, ref)
 
-		var outbound []byte
-		var keyID string
-		if breakGlass {
-			if err := plain.Reveal(func(raw []byte) error {
-				outbound = append([]byte(nil), raw...)
-				return nil
-			}); err != nil {
-				putErrs = append(putErrs, fmt.Errorf("secret: %s: reveal: %w", formatRef(targetRef), err))
+		var isInitial bool
+		if forceInitial != nil {
+			isInitial = *forceInitial
+		} else {
+			exists, existErr := h.hasExistingSecret(ctx, targetRef, wt.name, wt.adaptor)
+			if existErr != nil {
+				putErrs = append(putErrs, existErr)
 				continue
 			}
-		} else {
-			outbound = sealedBlob
-			keyID = sealedKeyID
+			isInitial = !exists
 		}
 
-		putBuf, err := NewBuffer(append([]byte(nil), outbound...))
+		putBuf, err := NewBuffer(append([]byte(nil), sealedBlob...))
 		if err != nil {
-			clear(outbound)
 			putErrs = append(putErrs, fmt.Errorf("secret: %s: lock outbound: %w", formatRef(targetRef), err))
 			continue
 		}
 
 		oldEntry, _ := h.cache.get(targetRef)
-		putErr := wt.writer.Put(ctx, targetRef, putBuf)
+		newVersion, writeErr := h.writeSealed(ctx, targetRef, wt.name, wt.adaptor, putBuf, isInitial)
 		_ = putBuf.Destroy()
-		if breakGlass {
-			clear(outbound)
-		}
-		if putErr != nil {
-			putErrs = append(putErrs, fmt.Errorf("secret: %s: adaptor %q Put: %w", formatRef(targetRef), wt.name, putErr))
+		if writeErr != nil {
+			putErrs = append(putErrs, writeErr)
 			continue
 		}
 
-		newVersion := targetRef.Version
-		if cs, ok := h.reg.capabilitiesFor(wt.name); ok && cs.versioner != nil {
-			if v, verr := cs.versioner.Version(ctx, targetRef); verr == nil && v != "" {
-				newVersion = v
-			}
-		}
-
-		if err := h.cache.replace(targetRef, newVersion, keyID, outbound, breakGlass); err != nil {
+		if err := h.cache.replace(targetRef, newVersion, sealedKeyID, sealedBlob); err != nil {
 			putErrs = append(putErrs, fmt.Errorf("secret: %s: cache update: %w", formatRef(targetRef), err))
 			continue
 		}
@@ -410,9 +491,6 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, targets ...str
 			Reason:     EventRotatePush,
 		})
 
-		// The write is committed: enforce the configured version retention
-		// on this target now. A retention failure does not undo the new
-		// version; it is reported alongside any Put failures.
 		if err := h.enforceRetention(ctx, targetRef, wt.name); err != nil {
 			putErrs = append(putErrs, err)
 		}
@@ -422,9 +500,10 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, targets ...str
 }
 
 // Relay copies an opaque ciphertext envelope from one adaptor to another
-// without ever opening the enclave or touching plaintext (DEC-20261216-132500).
-// Because spa1 AAD binds strictly to the logical secret Key, from.Key and to.Key
-// must match; cross-key transplants fail closed.
+// without ever opening the enclave or touching plaintext. Because spa1
+// AAD binds strictly to the logical secret Key, from.Key and to.Key must
+// match; cross-key transplants fail closed. Relaying into a Ref owned by
+// a different registered module also fails closed with ErrDuplicateModuleRef.
 func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -454,10 +533,6 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 		return err
 	}
 	dstName := dstAdaptor.Name()
-	cs, ok := h.reg.capabilitiesFor(dstName)
-	if !ok || cs.writer == nil {
-		return fmt.Errorf("%w: %q", ErrWriterNotSupported, dstName)
-	}
 
 	resolvedFrom := Ref{
 		Adaptor: srcAdaptor.Name(),
@@ -470,11 +545,16 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 		Version: to.Version,
 	}
 
+	if dstOwner, dstOwned := h.reg.resolveOpByRef(Ref{Adaptor: dstName, Key: dstKey}); dstOwned {
+		srcOwner, srcOwned := h.reg.resolveOpByRef(Ref{Adaptor: srcAdaptor.Name(), Key: srcKey})
+		if !srcOwned || srcOwner.name != dstOwner.name {
+			return fmt.Errorf("%w: relay destination %s is owned by module %q", ErrDuplicateModuleRef, formatRef(resolvedTo), dstOwner.name)
+		}
+	}
+
 	// Read opaque ciphertext from cache or source backend — never open enclave.
 	var blob []byte
 	if entry, hit := h.cache.get(resolvedFrom); hit {
-		blob = entry.ciphertext
-	} else if entry, hit := h.cache.get(from); hit {
 		blob = entry.ciphertext
 	} else {
 		blob, err = srcAdaptor.Get(ctx, resolvedFrom)
@@ -488,45 +568,33 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 	}
 	h.trackRef(srcAdaptor.Name(), srcKey)
 
-	breakGlass := h.isPlaintextRef(dstName, resolvedTo)
-	var keyID string
-	if !breakGlass {
-		hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
-		if err != nil {
-			return fmt.Errorf("secret: %s: %w", formatRef(resolvedFrom), translateEnvelopeError(err))
-		}
-		keyID = hdr.KeyID
+	hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
+	if err != nil {
+		return fmt.Errorf("secret: %s: %w", formatRef(resolvedFrom), translateEnvelopeError(err))
+	}
+
+	exists, existErr := h.hasExistingSecret(ctx, resolvedTo, dstName, dstAdaptor)
+	if existErr != nil {
+		return existErr
 	}
 
 	putBuf, err := NewBuffer(append([]byte(nil), blob...))
 	if err != nil {
 		return fmt.Errorf("secret: %s: lock relay payload: %w", formatRef(resolvedTo), err)
 	}
-	putErr := cs.writer.Put(ctx, resolvedTo, putBuf)
+	newVersion, writeErr := h.writeSealed(ctx, resolvedTo, dstName, dstAdaptor, putBuf, !exists)
 	_ = putBuf.Destroy()
-	if putErr != nil {
-		return fmt.Errorf("secret: %s: adaptor %q Put: %w", formatRef(resolvedTo), dstName, putErr)
+	if writeErr != nil {
+		return writeErr
 	}
 
-	newVersion := resolvedTo.Version
-	if cs.versioner != nil {
-		if v, verr := cs.versioner.Version(ctx, resolvedTo); verr == nil && v != "" {
-			newVersion = v
-		}
-	}
-
-	if err := h.cache.replace(resolvedTo, newVersion, keyID, blob, breakGlass); err != nil {
+	if err := h.cache.replace(resolvedTo, newVersion, hdr.KeyID, blob); err != nil {
 		return fmt.Errorf("secret: %s: cache update: %w", formatRef(resolvedTo), err)
 	}
 	h.trackRef(dstName, resolvedTo.Key)
 
-	// The copy is committed: enforce the configured version retention on
-	// the destination so Relay migrations do not accumulate stale versions.
 	if err := h.enforceRetention(ctx, Ref{Adaptor: dstName, Key: dstKey}, dstName); err != nil {
 		return err
 	}
 	return nil
 }
-
-// ensure locked import remains referenced for internal enclave invariants.
-var _ = (*locked.Buffer)(nil)

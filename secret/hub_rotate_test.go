@@ -9,27 +9,47 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// writableFakeVault extends fakeVault with Writer and Versioner capabilities.
-type writableFakeVault struct {
+// versionedFakeVault extends fakeVault with VersionStore tracking.
+type versionedFakeVault struct {
 	*fakeVault
-	mu      sync.Mutex
-	version int
-	puts    int
-	putErr  error
+	mu       sync.Mutex
+	version  int
+	puts     int
+	rotates  int
+	putErr   error
+	versions map[string][]VersionInfo
+	store    map[string]map[string][]byte
 }
 
-func newWritableFakeVault(name string) *writableFakeVault {
-	return &writableFakeVault{
+func newVersionedFakeVault(name string) *versionedFakeVault {
+	return &versionedFakeVault{
 		fakeVault: &fakeVault{
 			name:  name,
 			blobs: make(map[string][]byte),
 		},
+		versions: make(map[string][]VersionInfo),
+		store:    make(map[string]map[string][]byte),
 	}
 }
 
-func (w *writableFakeVault) Put(_ context.Context, ref Ref, value *Buffer) error {
+func (w *versionedFakeVault) recordVersion(key string, copied []byte) string {
+	w.version++
+	ver := fmt.Sprintf("v%d", w.version)
+	w.versions[key] = append(w.versions[key], VersionInfo{ID: ver, CreatedAt: time.Now().UTC()})
+	if w.store[key] == nil {
+		w.store[key] = make(map[string][]byte)
+	}
+	w.store[key][ver] = copied
+	w.fakeVault.mu.Lock()
+	w.fakeVault.blobs[key] = copied
+	w.fakeVault.mu.Unlock()
+	return ver
+}
+
+func (w *versionedFakeVault) Put(_ context.Context, ref Ref, value *Buffer) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.putErr != nil {
@@ -42,18 +62,52 @@ func (w *writableFakeVault) Put(_ context.Context, ref Ref, value *Buffer) error
 	}); err != nil {
 		return err
 	}
-	w.version++
 	w.puts++
-	w.fakeVault.mu.Lock()
-	w.fakeVault.blobs[ref.Key] = copied
-	w.fakeVault.mu.Unlock()
+	w.recordVersion(ref.Key, copied)
 	return nil
 }
 
-func (w *writableFakeVault) Version(_ context.Context, _ Ref) (string, error) {
+func (w *versionedFakeVault) Rotate(_ context.Context, ref Ref, value *Buffer) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return fmt.Sprintf("v%d", w.version), nil
+	if w.putErr != nil {
+		return "", w.putErr
+	}
+	var copied []byte
+	if err := value.Reveal(func(raw []byte) error {
+		copied = bytes.Clone(raw)
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	w.rotates++
+	return w.recordVersion(ref.Key, copied), nil
+}
+
+func (w *versionedFakeVault) ListVersions(_ context.Context, ref Ref) ([]VersionInfo, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	infos := w.versions[ref.Key]
+	if len(infos) == 0 {
+		return nil, fmt.Errorf("%w: versionedFakeVault: unknown key", ErrSecretNotFound)
+	}
+	out := make([]VersionInfo, len(infos))
+	copy(out, infos)
+	return out, nil
+}
+
+func (w *versionedFakeVault) DeleteVersion(_ context.Context, ref Ref, version string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	infos := w.versions[ref.Key]
+	for i, info := range infos {
+		if info.ID == version {
+			w.versions[ref.Key] = append(infos[:i], infos[i+1:]...)
+			delete(w.store[ref.Key], version)
+			return nil
+		}
+	}
+	return errors.New("versionedFakeVault: unknown version")
 }
 
 func TestDefaultGeneratorProducesLockedBase64URLSecret(t *testing.T) {
@@ -83,7 +137,6 @@ func TestDefaultGeneratorProducesLockedBase64URLSecret(t *testing.T) {
 	if len(decoded) != defaultGeneratedEntropyBytes {
 		t.Fatalf("decoded entropy len = %d, want %d", len(decoded), defaultGeneratedEntropyBytes)
 	}
-
 	allZero := true
 	for _, b := range decoded {
 		if b != 0 {
@@ -104,18 +157,13 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 	}
 	defer func() { _ = hub.Close() }()
 
-	primary := newWritableFakeVault("primary")
-	replica := newWritableFakeVault("replica")
-	op := &fakeOp{name: "echo", out: []byte("val:")}
-
+	primary := newVersionedFakeVault("primary")
+	replica := newVersionedFakeVault("replica")
 	if err := hub.Register(primary); err != nil {
 		t.Fatalf("Register primary: %v", err)
 	}
 	if err := hub.Register(replica); err != nil {
 		t.Fatalf("Register replica: %v", err)
-	}
-	if err := hub.RegisterOp(op); err != nil {
-		t.Fatalf("RegisterOp: %v", err)
 	}
 	if err := hub.SetDefault("primary"); err != nil {
 		t.Fatalf("SetDefault: %v", err)
@@ -134,13 +182,16 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 		return NewBuffer([]byte("rotated-secret-2026"))
 	}
 
+	// Unowned ref may use Hub.Rotate with explicit generator and fan-out.
 	ref := Ref{Key: "db/password"}
 	if err := hub.Rotate(context.Background(), ref, customGen, "primary", "replica"); err != nil {
-		t.Fatalf("Rotate: %v", err)
+		t.Fatalf("Rotate (initial): %v", err)
+	}
+	if primary.puts != 1 || replica.puts != 1 || primary.rotates != 0 || replica.rotates != 0 {
+		t.Fatalf("initial write should use Put: primary=(%d/%d) replica=(%d/%d)", primary.puts, primary.rotates, replica.puts, replica.rotates)
 	}
 
-	// Both backends received spa1 sealed ciphertext (never plaintext).
-	for _, v := range []*writableFakeVault{primary, replica} {
+	for _, v := range []*versionedFakeVault{primary, replica} {
 		v.fakeVault.mu.Lock()
 		stored := v.fakeVault.blobs["db/password"]
 		v.fakeVault.mu.Unlock()
@@ -152,14 +203,36 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 		}
 	}
 
-	// Execute consumes from cache (0 backend Get calls) and sees rotated plaintext.
-	res, err := hub.Execute(context.Background(), Ref{Adaptor: "primary", Key: "db/password"}, "echo", nil)
+	// Second call: replacement version uses Rotate with Hub-sealed ciphertext.
+	if err := hub.Rotate(context.Background(), ref, customGen, "primary", "replica"); err != nil {
+		t.Fatalf("Rotate (replacement): %v", err)
+	}
+	if primary.rotates != 1 || replica.rotates != 1 {
+		t.Fatalf("replacement write should use Rotate: primary=%d replica=%d", primary.rotates, replica.rotates)
+	}
+
+	// Register a module owning primary/db/password AFTER unowned Rotate:
+	// now direct Hub.Rotate must fail closed with ErrDuplicateModuleRef,
+	// and RotateFor + OpCall must consume from updated cache (0 backend Gets).
+	op := &fakeOp{name: "echo", ref: Ref{Adaptor: "primary", Key: "db/password"}, out: []byte("val:")}
+	runner, err := hub.RegisterOp(op)
 	if err != nil {
-		t.Fatalf("Execute primary: %v", err)
+		t.Fatalf("RegisterOp: %v", err)
 	}
-	if string(res) != "val:" {
-		t.Fatalf("Execute primary result = %q, want %q (op contract: finished result, no plaintext echo)", res, "val:")
+	if err := hub.Rotate(context.Background(), Ref{Adaptor: "primary", Key: "db/password"}, customGen); !errors.Is(err, ErrDuplicateModuleRef) {
+		t.Fatalf("direct Rotate on module-owned ref = %v, want ErrDuplicateModuleRef", err)
 	}
+
+	primary.calls.Store(0)
+	call := NewOpCall(context.Background(), nil)
+	if err := runner.Exec(call); err != nil {
+		t.Fatalf("Exec primary: %v", err)
+	}
+	call.WatchResult(func(res OpResult, err error) {
+		if err != nil || string(res.Out) != "val:" {
+			t.Fatalf("Exec primary result = (%q, %v), want (\"val:\", nil)", res.Out, err)
+		}
+	})
 	if op.saw != "rotated-secret-2026" {
 		t.Fatalf("op saw %q, want the rotated plaintext inside its scope", op.saw)
 	}
@@ -167,54 +240,18 @@ func TestHubRotateFanOutUpdatesCacheAndNotifies(t *testing.T) {
 		t.Fatalf("primary Get calls = %d, want 0 (served from updated cache)", got)
 	}
 
-	resRep, err := hub.Execute(context.Background(), Ref{Adaptor: "replica", Key: "db/password"}, "echo", nil)
-	if err != nil {
-		t.Fatalf("Execute replica: %v", err)
-	}
-	if string(resRep) != "val:" {
-		t.Fatalf("Execute replica result = %q, want %q (op contract: finished result, no plaintext echo)", resRep, "val:")
-	}
-	if op.saw != "rotated-secret-2026" {
-		t.Fatalf("replica op saw %q, want the rotated plaintext inside its scope", op.saw)
-	}
-	if got := replica.calls.Load(); got != 0 {
-		t.Fatalf("replica Get calls = %d, want 0 (served from updated cache)", got)
-	}
-
 	evMu.Lock()
 	defer evMu.Unlock()
-	if len(events) != 2 {
-		t.Fatalf("received %d events, want 2", len(events))
+	if len(events) != 4 {
+		t.Fatalf("received %d events, want 4", len(events))
 	}
 	for _, ev := range events {
 		if ev.Reason != EventRotatePush {
 			t.Fatalf("event reason = %q, want %q", ev.Reason, EventRotatePush)
 		}
-		if ev.NewVersion != "v1" {
-			t.Fatalf("event NewVersion = %q, want %q", ev.NewVersion, "v1")
+		if ev.NewVersion == "" {
+			t.Fatalf("event NewVersion must be non-empty: %+v", ev)
 		}
-	}
-}
-
-func TestHubRotateRejectsReadOnlyTarget(t *testing.T) {
-	master := newTestMaster(t)
-	hub, err := newTestHub(t, master)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = hub.Close() }()
-
-	readOnly := &fakeVault{name: "ro", blobs: map[string][]byte{}}
-	if err := hub.Register(readOnly); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := hub.SetDefault("ro"); err != nil {
-		t.Fatalf("SetDefault: %v", err)
-	}
-
-	err = hub.Rotate(context.Background(), Ref{Key: "db/password"}, nil)
-	if !errors.Is(err, ErrWriterNotSupported) {
-		t.Fatalf("want ErrWriterNotSupported, got %v", err)
 	}
 }
 
@@ -224,10 +261,8 @@ func TestHubRelayZeroPlaintextPassthrough(t *testing.T) {
 	sealed := sealForTest(t, srcRef, master, "relay-secret-value")
 
 	src := &fakeVault{name: "src", blobs: map[string][]byte{"api/token": bytes.Clone(sealed)}}
-	dst := newWritableFakeVault("dst")
+	dst := newVersionedFakeVault("dst")
 
-	// Use a KeyProvider with a DIFFERENT keyID so we prove Relay never opens
-	// the envelope (KeyProvider is never consulted during Relay).
 	var keyLoads atomic.Int32
 	countingProvider := &countingKeyProvider{
 		keyID: "unrelated-key-id",
@@ -251,9 +286,8 @@ func TestHubRelayZeroPlaintextPassthrough(t *testing.T) {
 	if err := hub.Relay(context.Background(), srcRef, Ref{Adaptor: "dst", Key: "api/token"}); err != nil {
 		t.Fatalf("Relay: %v", err)
 	}
-
 	if got := keyLoads.Load(); got != 0 {
-		t.Fatalf("KeyProvider.Load called %d times during Relay, want 0 (zero-plaintext passthrough)", got)
+		t.Fatalf("KeyProvider.Load called %d times during Relay, want 0", got)
 	}
 
 	dst.fakeVault.mu.Lock()
@@ -263,7 +297,6 @@ func TestHubRelayZeroPlaintextPassthrough(t *testing.T) {
 		t.Fatalf("relayed ciphertext %q != original sealed blob %q", relayedBlob, sealed)
 	}
 
-	// Cross-key transplant must fail closed (AAD is bound to Key).
 	err = hub.Relay(context.Background(), srcRef, Ref{Adaptor: "dst", Key: "other/token"})
 	if !errors.Is(err, ErrAADVerifyFailed) {
 		t.Fatalf("cross-key Relay: want ErrAADVerifyFailed, got %v", err)
@@ -277,7 +310,6 @@ type countingKeyProvider struct {
 }
 
 func (c *countingKeyProvider) KeyID() string { return c.keyID }
-
 func (c *countingKeyProvider) Load(_ context.Context) (*Buffer, error) {
 	c.loads.Add(1)
 	return NewBuffer(bytes.Clone(c.key))

@@ -10,39 +10,20 @@ import (
 // DefaultSubscriberTimeout bounds each subscriber invocation.
 const DefaultSubscriberTimeout = 2 * time.Second
 
-// RetentionPolicy is the version retention policy declared by each module
-// adaptor that implements Pruner. The adaptor declares the policy; the Hub
-// owns evaluation and deletion via Pruner.ListVersions/DeleteVersion. At
-// least one constraint must be active for deletion to happen; both together
-// compose with OR semantics: a version is retired when it falls outside the
-// newest KeepVersions window OR when it is older than MaxAge. The newest
-// (latest) version is always protected: it is never retired for age reasons,
-// even when the whole key is older than MaxAge. MaxAge requires the backend
-// to report CreatedAt; versions with unknown age are never deleted for age
-// reasons (fail-safe). A zero policy disables pruning.
-type RetentionPolicy struct {
-	// KeepVersions is the count window: the newest N versions survive a
-	// prune (the newest version is always protected regardless).
-	KeepVersions int
-	// MaxAge is the version TTL: versions older than this are retired
-	// even when they sit inside the KeepVersions window, except the newest
-	// (latest) version, which is never retired for age reasons.
-	MaxAge time.Duration
-}
-
-// active reports whether the policy would ever delete anything.
-func (p RetentionPolicy) active() bool {
-	return p.KeepVersions > 0 || p.MaxAge > 0
-}
-
-// validateRetentionPolicy rejects negative bounds declared by a module
-// adaptor; zero fields mean "unbounded/disabled".
-func validateRetentionPolicy(p RetentionPolicy) error {
-	if p.KeepVersions < 0 {
-		return fmt.Errorf("KeepVersions must be >= 0, got %d", p.KeepVersions)
+// validateLifecyclePolicy checks a module adaptor's mandatory
+// LifecyclePolicy at RegisterOp time (fail-closed).
+func validateLifecyclePolicy(p LifecyclePolicy) error {
+	if p.MaxKeep < 1 {
+		return fmt.Errorf("%w: MaxKeep must be >= 1, got %d", ErrInvalidLifecyclePolicy, p.MaxKeep)
 	}
-	if p.MaxAge < 0 {
-		return fmt.Errorf("MaxAge must be >= 0, got %v", p.MaxAge)
+	if p.TTL < 0 {
+		return fmt.Errorf("%w: TTL must be >= 0, got %v", ErrInvalidLifecyclePolicy, p.TTL)
+	}
+	if p.GraceTTL < 0 {
+		return fmt.Errorf("%w: GraceTTL must be >= 0, got %v", ErrInvalidLifecyclePolicy, p.GraceTTL)
+	}
+	if p.MaxKeep > 1 && p.GraceTTL == 0 {
+		return fmt.Errorf("%w: GraceTTL must be > 0 when MaxKeep > 1 (MaxKeep=%d)", ErrInvalidLifecyclePolicy, p.MaxKeep)
 	}
 	return nil
 }
@@ -53,7 +34,6 @@ type hubConfig struct {
 	keyProvider     KeyProvider
 	maxPayload      int
 	subTimeout      time.Duration
-	plaintextRefs   map[string]struct{}
 	auditLogger     AuditLogger
 	// pruneInterval>0 starts the Hub-owned background prune loop.
 	pruneInterval time.Duration
@@ -134,34 +114,12 @@ func WithSubscriberTimeout(d time.Duration) Option {
 	}
 }
 
-// WithPlaintextRefs is the explicit break-glass escape hatch: the listed
-// refs are stored and served un-enveloped so legacy readers can consume
-// them directly. This must come from explicit configuration, never from
-// the environment.
-func WithPlaintextRefs(refs ...Ref) Option {
-	return func(c *hubConfig) error {
-		c.plaintextRefs = make(map[string]struct{}, len(refs))
-		for _, ref := range refs {
-			if ref.Key == "" {
-				return fmt.Errorf("secret: plaintext policy ref requires a key")
-			}
-			c.plaintextRefs[plaintextRefKey(ref.Adaptor, ref.Key)] = struct{}{}
-		}
-		return nil
-	}
-}
-
 // WithPruneInterval starts the Hub-owned background prune loop: every
-// interval the Hub retires stale versions for the refs it has seen, using
-// the RetentionPolicy each target module adaptor declares via Pruner.
-// Adaptors without Pruner, or whose declared policy is inactive, are skipped.
-// Because module adaptors register after New, the loop accepts an interval
-// without a policy and is a no-op until a Pruner with an active policy is
-// registered. The loop only touches refs the Hub observed through reads,
-// writes, and Prune, so externally seeded keys enter its scope after their
-// first Hub call. Close stops the loop. Multiple Hub replicas may run it
-// concurrently: deletion is idempotent, duplicate work is harmless.
-// hub.Prune remains the manual catch-up entry point.
+// interval the Hub retires stale versions for the refs it has seen,
+// evaluating each module adaptor's declared LifecyclePolicy against the
+// vault's VersionStore. Adaptors without VersionStore are skipped during
+// best-effort background passes. Close stops the loop. hub.Prune remains
+// the manual catch-up entry point.
 func WithPruneInterval(d time.Duration) Option {
 	return func(c *hubConfig) error {
 		if d <= 0 {
@@ -170,10 +128,4 @@ func WithPruneInterval(d time.Duration) Option {
 		c.pruneInterval = d
 		return nil
 	}
-}
-
-// plaintextRefKey canonicalizes a plaintext-policy match key. An empty
-// adaptor matches the default adaptor as well.
-func plaintextRefKey(adaptor, key string) string {
-	return adaptor + "\x00" + key
 }

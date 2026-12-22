@@ -1,6 +1,6 @@
 # internal/envelope/fuzz_test.go
 
-- imports: 0 exact, 8 lazy (5 specifiers unresolved)
+- imports: 0 exact, 12 lazy (5 specifiers unresolved)
 - `fuzzSeedEnvelope` (function, line 26) calls 3 linked, 7 skipped (local-receiver 6, external-callee 1)
 - `assertEnvelopeSentinel` (function, line 57) calls 0 linked, 3 skipped (local-receiver 2, external-callee 1)
 - `environmentalErr` (function, line 74) calls 0 linked, 1 skipped (external-callee 1)

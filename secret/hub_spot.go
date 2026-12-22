@@ -202,8 +202,8 @@ func (p *spotPool) worker() {
 		case job := <-p.queue:
 			out, err := func() (out []byte, err error) {
 				defer func() {
-					if r := recover(); r != nil {
-						out, err = nil, fmt.Errorf("secret: spot job panicked: %v", r)
+					if recover() != nil {
+						out, err = nil, errors.New("secret: spot job panicked")
 					}
 				}()
 				return job.call.fn(job.ctx)

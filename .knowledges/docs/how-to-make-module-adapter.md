@@ -1,134 +1,85 @@
-# How to Make a Module Adapter (OpAdaptor)
+# How to Make a Module Adapter (`OpAdaptor`)
 
-Panduan untuk menulis **module adaptor** — operasi yang dieksekusi hub di
-dalam enclave scope. Op adaptor adalah **satu-satunya kode eksternal yang
-melihat plaintext**; BE hanya menerima hasil jadi.
+Panduan menulis **module adaptor** (kontrak M7, `DEC-20261222-163331`):
+**satu-satunya gerbang komunikasi BE** (`BE ↔ Module ↔ Hub ↔ Vault`) dan
+satu-satunya kode eksternal yang melihat plaintext di dalam enclave Hub.
 
-## 0. Kapan perlu (dan kapan tidak)
-
-| Kebutuhan | Pakai apa |
-|---|---|
-| Encrypt/Decrypt/Sign/HMAC/Verify generik | **Tidak perlu op adaptor** — sudah bawaan hub (gaya KMS): `hub.Encrypt/Decrypt/Sign/HMAC/Verify` |
-| Operasi berbentuk bisnis (verify password user, sign token internal, auth ke sistem khusus, dll.) | **OpAdaptor** |
-
-Prinsip: kalau operasinya bisa dinyatakan sebagai "kunci + bytes masuk →
-bytes keluar", itu kemungkinan sudah bawaan. Kalau butuh tahu bisnis,
-tulis OpAdaptor.
-
-## 1. Kontrak
+## 1. Kontrak wajib (`OpAdaptor`, `OpRunner`, `OpCall`)
 
 ```go
 type OpAdaptor interface {
-    Name() string
-    // plain: plaintext secret di locked buffer — baca via plain.Reveal (scoped).
-    // in:    input non-secret dari BE (payload, kandidat, parameter).
-    // return: hasil jadi — BUKAN plaintext mentah (pelanggaran kontrak jika mentah).
-    Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error)
+    Name() string               // identitas unik module
+    Ref() Ref                   // eksklusif 1 module (duplikat → ErrDuplicateModuleRef)
+    SecretSpec() SecretSpec     // wajib: EntropyBits (> 0, kelipatan 8) & Format
+    Lifecycle() LifecyclePolicy // wajib: MaxKeep >= 1, TTL >= 0, GraceTTL > 0 bila MaxKeep > 1
+    Run(ctx context.Context, plain *Buffer, in []byte) ([]byte, error)
+}
+
+type OpRunner interface {
+    Exec(call *OpCall) error
 }
 ```
 
-## 2. Cara adaptor mengonsumsi plaintext
+- `hub.RegisterOp(mod)` memvalidasi seluruh deklarasi wajib (fail-closed) dan
+  mengembalikan `OpRunner` eksklusif yang terikat permanen ke `mod.Ref()`.
+- `BE` tidak memanggil `hub.Execute` (sudah dihapus). `BE` membuat instance
+  `OpCall` single-use (`secret.NewOpCall(ctx, in)`), memanggil method Module,
+  dan mengamati hasil lewat `call.WatchResult(fn)`.
 
-`plain` menunjuk langsung ke region locked (`mmap+mlock`, bukan salinan
-heap). Baca lewat `Reveal` — scoped, plaintext tidak lolos dari closure:
+## 2. Contoh pemakaian
 
 ```go
-func (o *VerifyOp) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {
-    var ok bool
-    err := plain.Reveal(func(stored []byte) error {
-        ok = argon2idVerify(in, stored) // pakai raw langsung di sini
-        return nil
-    })
-    if err != nil { return nil, err }
-    if ok { return []byte{1}, nil }
-    return []byte{0}, nil
+type JWTModule struct {
+    runner secret.OpRunner
 }
-```
 
-Yang hub jamin di sekitar panggilan `Run`:
+func (m *JWTModule) Name() string        { return "jwt-hs256-sign" }
+func (m *JWTModule) Ref() secret.Ref     { return secret.Ref{Key: "svc/jwt-key"} }
+func (m *JWTModule) SecretSpec() secret.SecretSpec {
+    return secret.SecretSpec{EntropyBits: 256, Format: secret.SecretFormatRaw}
+}
+func (m *JWTModule) Lifecycle() secret.LifecyclePolicy {
+    return secret.LifecyclePolicy{MaxKeep: 2, TTL: 24 * time.Hour, GraceTTL: time.Hour}
+}
 
-1. **Sebelum**: enclave terbuka, `plain` di locked buffer, `in` dari BE.
-2. **Selama**: kode kamu berjalan dengan plaintext — gunakan langsung,
-   jangan salin ke heap seminimal mungkin, jangan log, jangan simpan.
-3. **Setelah** (return ATAU panic — hub recover): plaintext di-wipe,
-   referensi yang ditahan di luar scope membaca data yang sudah hancur
-   (fail-closed). Hasil jadi dikembalikan ke BE.
+// BE memanggil method Module (bukan Hub langsung):
+func (m *JWTModule) Execute(call *secret.OpCall) error {
+    return m.runner.Exec(call)
+}
 
-## 3. Contoh lengkap: JWT sign (encapsulated usage)
-
-```go
-package myops
-
-import (
-    "context"
-    "time"
-
-    "github.com/maulana-12/secret-plugable-adaptor/secret"
-)
-
-type JWTSignOp struct{ TTL time.Duration }
-
-func (o *JWTSignOp) Name() string { return "jwt-hs256-sign" }
-
-// plain = kunci signing HS256 (dari vault); in = payload claims (dari BE).
-// Token keluar sebagai hasil jadi — data yang memang dikirim lewat kawat.
-// Kunci tetap di enclave.
-func (o *JWTSignOp) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {
+func (m *JWTModule) Run(ctx context.Context, plain *secret.Buffer, in []byte) ([]byte, error) {
+    if err := ctx.Err(); err != nil { return nil, err }
+    if plain == nil || plain.IsDestroyed() { return nil, secret.ErrBufferDestroyed }
     var token []byte
     err := plain.Reveal(func(key []byte) error {
-        t, err := hs256Sign(key, in, o.TTL) // library JWT-mu
+        t, err := hs256Sign(key, in)
         if err != nil { return err }
         token = t
         return nil
     })
     return token, err
 }
+
+// Startup:
+runner, err := hub.RegisterOp(jwtMod)
+jwtMod.runner = runner
+
+// Runtime (100 call paralel = 100 instance OpCall terpisah):
+call := secret.NewOpCall(ctx, claims)
+if err := jwtMod.Execute(call); err != nil { return err }
+call.WatchResult(func(res secret.OpResult, err error) {
+    // res.Out & res.SecretVersion terikat eksklusif pada call ini
+})
 ```
 
-## 4. Aturan (wajib)
+## 3. Aturan wajib
 
-1. **Return hasil jadi** — mengembalikan plaintext mentah = pelanggaran
-   kontrak adapter (terdeteksi review/conformance).
-2. **Tidak ada persistensi** — jangan tulis plaintext ke disk/log/telemetry;
-   tidak ada goroutine yang menahan `plain` melewati `Run`.
-3. **Hormati `ctx`** — batalkan pekerjaan saat ctx cancel.
-4. **Deterministik & idempoten** — op bisa dipanggil ulang oleh hub.
-5. **Bebas efekt**: op boleh import library apa pun (argon2, JWT, driver) —
-   SDK-nya hidup di package op-mu, bukan di hub.
-
-## 5. Registrasi & pemanggilan
-
-```go
-hub, err := secret.New()
-if err != nil { /* ... */ }
-defer func() { _ = hub.Close() }()
-if err := hub.Register(yourvault.New(cfg)); err != nil { /* ... */ } // peran vault (ciphertext courier)
-if err := hub.RegisterOp(myops.JWTSignOp{TTL: 15 * time.Minute}); err != nil { /* ... */ }
-if err := hub.RegisterOp(myops.VerifyOp{}); err != nil { /* ... */ }
-
-// BE — hanya hasil jadi:
-tok, err := hub.Execute(ctx, secret.Ref{Key: "svc/jwt-key"}, "jwt-hs256-sign", claimsBytes)
-if err != nil { /* ... */ }
-result, err := hub.Execute(ctx, secret.Ref{Key: "users/alice/hash"}, "argon2-verify", candidate)
-if err != nil { /* ... */ }
-ok := len(result) == 1 && result[0] == 1 // decode []byte hasil jadi sesuai kontrak op
-```
-
-`Execute` mengembalikan `([]byte, error)`; op Anda yang menentukan format
-hasil jadi (contoh `VerifyOp` mengembalikan `[]byte{1}` atau `[]byte{0}`).
-
-## 6. Verifikasi
-
-`adaptortest.ConformanceOp(t, op, fakeSecret)` — memverifikasi: nama valid,
-hasil `Run` ada dan tidak mengandung plaintext sample, serta `Run` pada
-buffer yang sudah di-destroy gagal (fail-closed). Integration test dengan
-backend asli = tanggung jawab repo op-mu. (Panic di `Run` di-recover Hub saat
-`Execute`, tetapi conformance tidak menangkap panic sebagai lulus.)
-
-## Checklist akhir
-
-- [ ] `Name` + `Run` ✓
-- [ ] Plaintext hanya via `plain.Reveal` di dalam scope ✓
-- [ ] Return hasil jadi, bukan plaintext mentah ✓
-- [ ] Tanpa log/persistensi plaintext ✓
-- [ ] `ConformanceOp` lulus ✓
+1. **Return hasil jadi** — Hub menolak output yang meng-alias `plain` atau
+   mengandung byte plaintext mentah sebelum `plain.Destroy()`.
+2. **Stateless & concurrency-safe** — dilarang menyimpan `call`, `plain`, atau
+   hasil di field struct module.
+3. **Plaintext hanya di dalam `plain.Reveal(...)`** — tanpa log, persistensi,
+   atau salinan heap.
+4. **Satu `OpCall` = satu eksekusi** (`ErrCallAlreadyExecuted` jika dipakai
+   ulang); `WatchResult` aman dipanggil sebelum, saat, atau sesudah `Exec`.
+5. **Verifikasi** dengan `adaptortest.ConformanceOp(t, op, sampleSecret)`.

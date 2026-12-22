@@ -1,6 +1,6 @@
 # secret/buffer.go
 
-- imports: 0 exact, 8 lazy (2 specifiers unresolved)
+- imports: 0 exact, 12 lazy (2 specifiers unresolved)
 - `Buffer` (type, line 17)
 - `NewBuffer` (function, line 24) calls 1 linked, 2 skipped (external-callee 2)
 - `newLockedBuffer` (function, line 35) calls 1 linked, 2 skipped (external-callee 2)

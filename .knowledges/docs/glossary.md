@@ -1,30 +1,27 @@
 # Glossary
 
-Istilah yang dipakai di seluruh dokumen. Sumber kebenaran definisi: PRD +
-detail-plan; decision history untuk keputusan di baliknya.
+Istilah yang dipakai di seluruh dokumen (selaras kontrak M7,
+`DEC-20261222-163331`, `DEC-20261222-163332`).
 
 | Istilah | Definisi |
 |---|---|
-| **Hub** | Core library (`secret/`) — penjaga secret + sandbox eksekusi generik. Enkripsi/isolasi/rotasi monopoli hub. |
-| **Enclave** | Wilayah memori terisolasi di dalam hub tempat plaintext hidup sesaat (open/seal/op). |
-| **Envelope (`spa1`)** | Format ciphertext milik hub: `spa1\|1\|keyid\|dekwrap\|nonce\|ct\|tag` (magic/versi literal, keyid teks, field biner base64url, pemisah `\|`). Backend hanya menyimpan blob ini. |
-| **AAD** | Additional Authenticated Data — di-bind ke `key` (bukan adaptor): transplant lintas key ditolak; relay lintas backend untuk key yang sama sah. |
-| **Vault adaptor** | Peran adaptor yang menghubungkan hub ↔ backend secret. Wajib `Name`+`Get` (ciphertext); opsional `Watcher`/`Versioner`/`Writer`/`Rotator`/`Pruner`. Dibuat pihak ketiga. |
-| **Module adaptor (`OpAdaptor`)** | Peran adaptor yang mengeksekusi operasi berbentuk bisnis di dalam enclave scope — satu-satunya kode eksternal yang melihat plaintext. Dibuat pihak ketiga/BE. |
-| **`CryptoAdaptor`** | Capability untuk kebutuhan envelope hub sendiri: `WrapDEK`/`UnwrapDEK`/`KDF` (Argon2id, KMS, RSA-wrap). Bukan layanan kripto aplikasi. |
-| **`Execute`** | Jalur konsumsi operasi bisnis: `hub.Execute(ctx, ref, op, in)` — open → `OpAdaptor.Run` di enclave → wipe → hasil jadi ke BE. |
-| **Operasi kripto generik** | Bawaan hub, gaya KMS: `Encrypt`/`Decrypt`/`Sign`/`HMAC`/`Verify`. BE tukar data; kunci tidak pernah keluar. |
-| **Relay** | `hub.Relay(from, to)` — pindahkan ciphertext antar adaptor tanpa dekripsi (sync antar-vault, migrasi, backup). Zero-plaintext. |
-| **Cache isolat** | Cache ciphertext + metadata di heap (TTL+LRU, bounded). Plaintext tidak pernah di-cache. Default TTL global 5m; integrasi notify menginvalidasi event-driven sehingga TTL jadi jaring pengaman. |
-| **`Pruner` / `RetentionPolicy`** | Capability opsional module adaptor untuk retensi versi: `KeepVersions` (jendela jumlah) dan `MaxAge` (TTL umur), OR; dideklarasikan adaptor, dieksekusi Hub via `Prune`/ticker `WithPruneInterval`/CLI `prune`. Versi latest selalu dilindungi dari TTL; umur tak diketahui tidak dihapus; urutan `CreatedAt` mundur fail-closed (`ErrInvalidVersionOrder`). |
-| **`SecretSpec` / `SecretSpecProvider`** | Capability opsional module adaptor (`OpAdaptor`) untuk mendeklarasikan kebutuhan secret yang dikonsumsinya: `EntropyBits` (> 0, kelipatan 8) + `Format` (`raw`/`hex`/`base64url`). Dibaca sekali saat `RegisterOp` (malformed fail-closed `ErrInvalidSecretSpec`); generasi material tetap monopoli Hub (`crypto/rand` → locked buffer → seal → fan-out) via `hub.RotateFor`/`RotateForOps` — multi-op mengambil `max(EntropyBits)`, format konflik fail-closed `ErrSecretSpecConflict`. Prioritas generator: `Generator` eksplisit > spec modul > config rotate CLI (`--op`) > default 256-bit/base64url. |
-| **Spot** | Klaim kapasitas (RAM slot + antrian worker) sebelum kerja crypto: `Claim` (blocking) / `TryClaim` (fail-fast) / `Release`. |
-| **Keyring / rewrap** | Kumpulan kunci envelope: satu `primary` (seal) + `retired[]` (open). Rewrap = rotasi kunci 3 fase (dual-read → reencrypt → retire). |
-| **Transition period** | Window dual-read saat rotasi kunci. Policy per kelas: `immediate` (hard cut) atau `duration T`; precedence ref > adaptor > global. |
-| **`KeyProvider`** | Kontrak sumber kunci envelope — milik integrator (keyfile/KMS mereka). Hub tidak pernah membaca env. |
-| **Locked buffer** | Alokasi via `mmap+mlock` di luar heap Go: guard pages, canary, `MADV_DONTDUMP`, wipe anti-optimisasi. Fail-closed saat mlock gagal. |
-| **`BestEffortDarwinOnly`** | Escape hatch testing di macOS: `secret.EnableBestEffortDarwinOnly()` (config CLI `best_effort_darwin_only`) menoleransi kegagalan mlock/guard/madvise; hanya darwin, eksplisit (tanpa env), harus sebelum alokasi pertama; secret bisa masuk swap/core dump. Default tetap fail-closed. |
-| **Fail-closed** | Kegagalan mekanisme keamanan menghasilkan error (bukan fallback diam-diam): mlock gagal, budget RAM penuh, AAD mismatch. |
-| **Ref** | Alamat secret: `{Adaptor, Key, Version}`; `Adaptor` kosong = default adaptor. |
-| **Conformance kit** | `adaptortest` — test suite untuk memverifikasi adaptor pihak ketiga terhadap kontrak, tanpa kredensial produksi. |
-| **General adaptor** | Prinsip: hub mendefinisikan kontrak, tidak membuat implementasi. Semua adaptor dibuat pihak ketiga. |
+| **Hub** | Core library (`secret/`) — memonopoli generasi secret, envelope `spa1`, isolasi locked RAM, evaluasi lifecycle (`RotateNotify`/`Prune`), dan audit metadata-only. |
+| **Enclave** | Wilayah memori terisolasi (locked RAM) tempat plaintext dibuka sesaat untuk `OpAdaptor.Run`. |
+| **Envelope (`spa1`)** | Format ciphertext milik hub: `spa1\|1\|keyid\|dekwrap\|nonce\|ct\|tag` (AAD terikat ke `Ref.Key`). Vault hanya menyimpan blob ini. |
+| **Vault adaptor (`Adaptor`)** | Kontrak backend secret: wajib `Name`, `Get`, `Put` (inisialisasi awal), `Rotate(ctx, ref, *Buffer)` (penggantian versi dengan ciphertext Hub); opsional `VersionStore`. Tidak pernah generate plaintext atau mendeklarasikan TTL/retensi. |
+| **`VersionStore`** | Capability opsional vault adaptor (pecahan dari `Pruner` lama): `ListVersions` (oldest→newest, wrap `ErrSecretNotFound` bila key kosong) dan `DeleteVersion`. |
+| **Module adaptor (`OpAdaptor`)** | Satu-satunya pintu masuk & keluar bagi BE (`BE ↔ Module ↔ Hub ↔ Vault`) dan satu-satunya kode eksternal yang melihat plaintext. Wajib mendeklarasikan `Name`, `Ref` (eksklusif 1 module), `SecretSpec`, `Lifecycle`, dan `Run`. |
+| **`OpCall` & `WatchResult`** | Handle single-use per permintaan (`secret.NewOpCall(ctx, in)`) yang mengikat 1 lifecycle ↔ 1 slot hasil one-shot (`sync.Once` + `close(done)`), bebas tertukar pada eksekusi konkuren tanpa correlation ID global. |
+| **`OpRunner`** | Handle eksklusif yang dikembalikan `hub.RegisterOp(mod)` dan terikat permanen pada `mod.Ref()`. Dipanggil internal oleh module lewat `runner.Exec(call)`. |
+| **`SecretSpec`** | Deklarasi wajib di `OpAdaptor`: `EntropyBits` (> 0, kelipatan 8) + `Format` (`raw`/`hex`/`base64url`). Hub yang men-generate materialnya. |
+| **`LifecyclePolicy`** | Deklarasi wajib di `OpAdaptor`: `MaxKeep >= 1`, `TTL >= 0` (`0` = tanpa expiry), `GraceTTL > 0` bila `MaxKeep > 1`. |
+| **`RotateNotify`** | `hub.RotateNotify(ctx)` — pemicu cron/in-process: cek `TTL` via `VersionStore` → inisialisasi via `Put` (hanya pada `ErrSecretNotFound`/list kosong) atau ganti versi via `Rotate` → prune `MaxKeep`/`GraceTTL`. |
+| **Relay** | `hub.Relay(from, to)` — salin ciphertext `spa1` antar vault tanpa dekripsi (zero-plaintext). |
+| **Cache isolat** | Cache ciphertext + metadata di heap (TTL+LRU, bounded; default 1024 entri / TTL 5m). Plaintext selalu ditolak. |
+| **Keyring / rewrap** | Kumpulan kunci envelope: satu `primary` (seal) + `retired[]` (open). Rewrap = rotasi kunci 3 fase (`immediate` atau `duration`). |
+| **`KeyProvider`** | Kontrak sumber kunci master envelope milik integrator. Hub tidak pernah membaca env. |
+| **Locked buffer** | Alokasi `mmap+mlock` di luar heap Go: guard pages, canary, `MADV_DONTDUMP`, wipe anti-optimisasi. Fail-closed saat `mlock` gagal. |
+| **`BestEffortDarwinOnly`** | Escape hatch testing khusus macOS (`secret.EnableBestEffortDarwinOnly()`), eksplisit & sebelum alokasi pertama. |
+| **Spot** | Klaim kapasitas (RAM slot + antrian worker): `Claim` / `TryClaim` / `Release`. |
+| **Fail-closed** | Kegagalan keamanan menghasilkan error (`ErrMlockFailed`, `ErrDuplicateModuleRef`, `ErrVersionStoreNotSupported`, `ErrUnknownVersionAge`, `ErrInvalidVersionOrder`, `ErrCallAlreadyExecuted`). |
+| **Conformance kit** | `adaptortest` — test suite untuk memverifikasi vault & module adaptor tanpa kredensial produksi. |

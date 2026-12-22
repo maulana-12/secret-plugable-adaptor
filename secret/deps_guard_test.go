@@ -23,7 +23,6 @@ var corePackages = []string{
 	"../internal/locked",
 	"../internal/envelope",
 	"../internal/capacity",
-	"../cli",
 }
 
 // isStdlib reports whether an import path belongs to the Go standard
@@ -73,7 +72,6 @@ func TestCoreNeverReadsEnvironment(t *testing.T) {
 		filepath.Join("..", "internal", "locked"),
 		filepath.Join("..", "internal", "envelope"),
 		filepath.Join("..", "internal", "capacity"),
-		filepath.Join("..", "cli"),
 	}
 	banned := map[string]bool{"Getenv": true, "LookupEnv": true, "Environ": true}
 	for _, dir := range dirs {
@@ -114,7 +112,7 @@ func TestCoreNeverReadsEnvironment(t *testing.T) {
 
 // TestNoPublicPlaintextAccessors pins the API contract: no exported type
 // may expose value-leaking accessors, and the Hub has no plaintext Get —
-// consumption is Execute and the generic crypto ops only.
+// BE communicates strictly through module adaptors and OpCall.
 func TestNoPublicPlaintextAccessors(t *testing.T) {
 	banned := []string{"String", "GoString", "Bytes", "RawBytes", "Payload", "MarshalJSON", "MarshalText", "MarshalBinary"}
 	types := []reflect.Type{
@@ -131,6 +129,12 @@ func TestNoPublicPlaintextAccessors(t *testing.T) {
 		}
 	}
 	if _, found := reflect.TypeOf(&Hub{}).MethodByName("Get"); found {
-		t.Error("*Hub must not expose Get: backends consume via Execute and generic ops only")
+		t.Error("*Hub must not expose Get: BE communicates through module adaptors only")
+	}
+	if _, found := reflect.TypeOf(&Hub{}).MethodByName("Execute"); found {
+		t.Error("*Hub must not expose Execute: BE communicates through module adaptors and OpCall only")
+	}
+	if _, found := reflect.TypeOf(&Hub{}).MethodByName("Envelope"); found {
+		t.Error("*Hub must not expose Envelope: ciphertext must not leak out of Hub")
 	}
 }

@@ -1,4 +1,4 @@
-// The M4 exit-criteria trial: a foreign-module adaptor + op adapter must
+// The M4/M7 exit-criteria trial: a foreign-module adaptor + op adapter must
 // pass the repo's conformance kit unchanged, importing only the public API.
 // Run from this directory: go test ./...
 package trial
@@ -22,14 +22,9 @@ func TestThirdPartyOpConformance(t *testing.T) {
 	adaptortest.ConformanceOp(t, ReportOp{}, []byte("sample-secret-material"))
 }
 
-// Prove the module boundary: the trial imports only the public contract —
-// compile-time witness that every capability used here is exported from the
-// core module (Adaptor, Writer, Versioner, Watcher, OpAdaptor, Buffer,
-// Event, EventNotify, ErrBufferDestroyed, adaptortest kit).
+// Compile-time witness of the public M7 contract.
 var (
-	_ secret.Adaptor   = (*Adaptor)(nil)
-	_ secret.Writer    = (*Adaptor)(nil)
-	_ secret.Versioner = (*Adaptor)(nil)
-	_ secret.Watcher   = (*Adaptor)(nil)
-	_ secret.OpAdaptor = ReportOp{}
+	_ secret.Adaptor      = (*Adaptor)(nil)
+	_ secret.VersionStore = (*Adaptor)(nil)
+	_ secret.OpAdaptor    = ReportOp{}
 )

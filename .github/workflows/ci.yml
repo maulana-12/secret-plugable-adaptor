@@ -39,8 +39,8 @@ jobs:
       - name: Test -race
         run: go test -race ./...
 
-      # M4 exit criterion: a foreign-module adaptor + op adapter (own go.mod,
-      # public API only) must pass the conformance kit unchanged.
+      # Foreign-module adaptor + op adapter (own go.mod, public API only)
+      # must pass the conformance kit unchanged.
       - name: Third-party adaptor trial (out-of-tree module)
         run: go test ./...
         working-directory: examples/adaptor-trial
@@ -50,10 +50,3 @@ jobs:
       # core never calls os.Getenv / os.LookupEnv. PRD acceptance #4/#13 and
       # roadmap M6: backend SDKs live exclusively in third-party adaptor
       # packages, keys are injected via KeyProvider.
-
-      - name: CLI binary size check (< 15 MB, PRD §10)
-        run: |
-          go build -o /tmp/opencode/secret-adaptor ./cmd/secret-adaptor
-          size=$(stat -c%s /tmp/opencode/secret-adaptor)
-          echo "secret-adaptor binary: $size bytes"
-          test "$size" -lt 15728640

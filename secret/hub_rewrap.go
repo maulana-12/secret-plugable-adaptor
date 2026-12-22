@@ -2,7 +2,6 @@ package secret
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -143,9 +142,6 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 	if err != nil {
 		return err
 	}
-	if h.isPlaintextRef(adaptor.Name(), ref) {
-		return fmt.Errorf("secret: %s: cannot rewrap break-glass plaintext ref", formatRef(ref))
-	}
 
 	ring, err := h.ensureKeyRing(ctx)
 	if err != nil {
@@ -220,13 +216,8 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 		return fmt.Errorf("secret: %s: seal during rewrap: %w", formatRef(resolvedRef), translateEnvelopeError(err))
 	}
 
-	if err := h.cache.replace(resolvedRef, version, sealedKeyID, rewrappedBlob, false); err != nil {
+	if err := h.cache.replace(resolvedRef, version, sealedKeyID, rewrappedBlob); err != nil {
 		return fmt.Errorf("secret: %s: cache replace after rewrap: %w", formatRef(resolvedRef), err)
-	}
-	if ref.Adaptor != resolvedRef.Adaptor {
-		if err := h.cache.replace(ref, version, sealedKeyID, rewrappedBlob, false); err != nil {
-			return fmt.Errorf("secret: %s: cache replace (caller ref): %w", formatRef(ref), err)
-		}
 	}
 	h.trackRef(adaptor.Name(), resolvedRef.Key)
 
@@ -239,5 +230,3 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 	ring.purgeExpired()
 	return nil
 }
-
-var _ = errors.New

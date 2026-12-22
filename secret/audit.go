@@ -19,17 +19,11 @@ const (
 	AuditActionRegisterOp  AuditAction = "register-op"
 	AuditActionSetDefault  AuditAction = "set-default"
 	AuditActionExecute     AuditAction = "execute"
-	AuditActionEncrypt     AuditAction = "encrypt"
-	AuditActionDecrypt     AuditAction = "decrypt"
-	AuditActionSign        AuditAction = "sign"
-	AuditActionHMAC        AuditAction = "hmac"
-	AuditActionVerify      AuditAction = "verify"
 	AuditActionRefresh     AuditAction = "refresh"
 	AuditActionRotate      AuditAction = "rotate"
 	AuditActionRelay       AuditAction = "relay"
 	AuditActionRewrap      AuditAction = "rewrap"
 	AuditActionPrune       AuditAction = "prune"
-	AuditActionWatchNotify AuditAction = "watch-notify"
 	AuditActionSpotClaim   AuditAction = "spot-claim"
 	AuditActionClose       AuditAction = "close"
 )
@@ -304,10 +298,14 @@ func auditErrorCode(err error) string {
 		return "duplicate_adaptor"
 	case errors.Is(err, ErrAdaptorNotFound):
 		return "adaptor_not_found"
+	case errors.Is(err, ErrSecretNotFound):
+		return "secret_not_found"
 	case errors.Is(err, ErrOpNotFound):
 		return "op_not_found"
 	case errors.Is(err, ErrDuplicateOp):
 		return "duplicate_op"
+	case errors.Is(err, ErrDuplicateModuleRef):
+		return "duplicate_module_ref"
 	case errors.Is(err, ErrBufferDestroyed):
 		return "buffer_destroyed"
 	case errors.Is(err, ErrMlockFailed):
@@ -322,12 +320,18 @@ func auditErrorCode(err error) string {
 		return "aad_verify_failed"
 	case errors.Is(err, ErrHubClosed):
 		return "hub_closed"
-	case errors.Is(err, ErrWriterNotSupported):
-		return "writer_not_supported"
-	case errors.Is(err, ErrPrunerNotSupported):
-		return "pruner_not_supported"
-	case errors.Is(err, ErrRetentionPolicyNotConfigured):
-		return "retention_policy_not_configured"
+	case errors.Is(err, ErrVersionStoreNotSupported):
+		return "version_store_not_supported"
+	case errors.Is(err, ErrInvalidVersionOrder):
+		return "invalid_version_order"
+	case errors.Is(err, ErrUnknownVersionAge):
+		return "unknown_version_age"
+	case errors.Is(err, ErrInvalidSecretSpec):
+		return "invalid_secret_spec"
+	case errors.Is(err, ErrInvalidLifecyclePolicy):
+		return "invalid_lifecycle_policy"
+	case errors.Is(err, ErrCallAlreadyExecuted):
+		return "call_already_executed"
 	case errors.Is(err, ErrPlaintextCacheRejected):
 		return "plaintext_cache_rejected"
 	case errors.Is(err, context.Canceled):

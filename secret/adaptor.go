@@ -7,55 +7,28 @@ import (
 
 // Adaptor is the required contract for a secret backend (vault role).
 // Implementations are owned by third parties; this repo ships none.
-// The payload returned by Get is an opaque envelope ciphertext: the Hub
-// opens it, never the backend and never the caller.
+// Vault adaptors never generate plaintext and never declare TTL or
+// retention policies: the Hub owns all generation and spa1 sealing.
 type Adaptor interface {
 	// Name is the registry key used by Ref.Adaptor and SetDefault.
 	Name() string
-	// Get fetches the opaque ciphertext envelope for ref.
+	// Get fetches the opaque ciphertext envelope for ref. Absent keys
+	// must return an error wrapping ErrSecretNotFound (and nil bytes).
 	Get(ctx context.Context, ref Ref) ([]byte, error)
-}
-
-// Watcher is the optional "how to notice rotate" capability for backends
-// with native push notifications (GSM Pub/Sub, webhook). An adaptor
-// without it stays valid: the Hub falls back to Versioner polling or
-// on-demand Refresh.
-type Watcher interface {
-	// Watch streams metadata-only rotation events for ref until stop is
-	// called or ctx is cancelled. The channel carries no secret values.
-	Watch(ctx context.Context, ref Ref) (events <-chan Event, stop func() error, err error)
-}
-
-// Versioner is the optional capability exposing backend version
-// metadata, enabling the Hub's polling fallback for backends without a
-// Watcher.
-type Versioner interface {
-	// Version reports the current backend version for ref.
-	Version(ctx context.Context, ref Ref) (string, error)
-}
-
-// Writer is the optional capability required to become a hub.Rotate
-// target. The value handed to Put is a locked *Buffer the Hub has
-// already sealed: backends only ever move ciphertext.
-type Writer interface {
-	// Put stores value (opaque ciphertext) as a new version of ref.
+	// Put stores value (opaque spa1 ciphertext generated and sealed by the
+	// Hub) for initial creation of ref.
 	Put(ctx context.Context, ref Ref, value *Buffer) error
+	// Rotate stores value (opaque spa1 ciphertext generated and sealed by
+	// the Hub) as a replacement version for ref and reports the version it
+	// created.
+	Rotate(ctx context.Context, ref Ref, value *Buffer) (newVersion string, err error)
 }
 
-// Rotator is the optional capability to trigger rotation on a
-// self-rotating backend (vault-managed rotation) instead of pushing an
-// application-generated value.
-type Rotator interface {
-	// Rotate asks the backend to produce a new version of ref and
-	// reports the version it created.
-	Rotate(ctx context.Context, ref Ref) (newVersion string, err error)
-}
-
-// VersionInfo is one backend version reported by Pruner.ListVersions.
+// VersionInfo is one backend version reported by VersionStore.ListVersions.
 // It is metadata only: an identifier plus the backend-reported creation
-// time. CreatedAt may be zero when a backend does not expose it; TTL-based
-// retention then treats that version as unexpired (fail-safe: unknown age
-// is never deleted for age reasons).
+// time. CreatedAt may be zero when a backend does not expose it; TTL
+// expiry evaluation fails closed when the latest version has zero
+// CreatedAt, and GraceTTL pruning treats unknown-age entries as unexpired.
 type VersionInfo struct {
 	// ID is the backend version identifier, usable as Ref.Version for
 	// pinned reads.
@@ -65,25 +38,17 @@ type VersionInfo struct {
 	CreatedAt time.Time
 }
 
-// Pruner is the optional capability exposing primitive version listing
-// and version deletion on a backend. The module adaptor declares its own
-// Hub-enforced RetentionPolicy via RetentionPolicy(); the Hub evaluates that
-// policy (keep-N / TTL) and calls these primitives after a successful
-// Rotate/Relay, from Prune, or from the optional WithPruneInterval ticker.
-// The adaptor never deletes versions on its own, and without Pruner the Hub
-// can never delete anything, so an adaptor remains free to be strictly
-// add-only.
-type Pruner interface {
-	// RetentionPolicy declares this module adaptor's retention policy. Zero
-	// bounds disable that bound; a zero policy disables Hub pruning entirely
-	// (fail-safe). Negative bounds are rejected at registration.
-	RetentionPolicy() RetentionPolicy
+// VersionStore is the optional capability exposing primitive version
+// listing and deletion on a vault adaptor. Policies (MaxKeep, TTL,
+// GraceTTL) live exclusively on module adaptors; the Hub evaluates them
+// against these storage facts.
+type VersionStore interface {
 	// ListVersions reports the backend versions of ref, oldest first and
-	// newest last. An absent key returns an error and a nil slice. Each
-	// ID must match the one accepted by Ref.Version when pinning a read.
-	// The Hub never retires the newest (last) entry for age reasons. When
-	// CreatedAt timestamps are reported they must be non-decreasing;
-	// misordered timestamps fail closed with ErrInvalidVersionOrder.
+	// newest last. An absent key must return an error wrapping
+	// ErrSecretNotFound and a nil slice. Each ID must match the one
+	// accepted by Ref.Version when pinning a read. When CreatedAt
+	// timestamps are reported they must be non-decreasing; misordered
+	// timestamps fail closed with ErrInvalidVersionOrder.
 	ListVersions(ctx context.Context, ref Ref) ([]VersionInfo, error)
 	// DeleteVersion deletes one version of ref. Deleting an absent
 	// version must fail without side effects.
@@ -103,13 +68,13 @@ const (
 	SecretFormatBase64URL SecretFormat = "base64url"
 )
 
-// SecretSpec is a module adaptor's declared requirement for the fresh
-// plaintext secret it consumes. The module declares the requirement; the Hub
-// generates the material (crypto/rand), locks it, seals it, and fans it out.
-// The zero value means "no declaration" and falls back to the Hub default.
+// SecretSpec is a module adaptor's mandatory requirement for the fresh
+// plaintext secret it consumes. The module declares the requirement; the
+// Hub generates the material (crypto/rand), locks it, seals it, and
+// stores it in the vault.
 type SecretSpec struct {
 	// EntropyBits is the required random entropy in bits. It must be
-	// positive and a multiple of 8 when a spec is declared.
+	// positive and a multiple of 8.
 	EntropyBits int
 	// Format is the encoding applied to the entropy bytes before storage.
 	Format SecretFormat
@@ -120,39 +85,41 @@ func (s SecretSpec) isZero() bool {
 	return s.EntropyBits == 0 && s.Format == ""
 }
 
-// SecretSpecProvider is the optional capability a module adaptor (OpAdaptor)
-// implements to declare the size and format of the secret it requires.
-// SecretSpec is read once at RegisterOp; invalid declarations fail closed
-// with ErrInvalidSecretSpec.
-type SecretSpecProvider interface {
-	SecretSpec() SecretSpec
+// LifecyclePolicy is the mandatory secret lifecycle declared by every
+// module adaptor. The Hub validates it once at RegisterOp and enforces it
+// via RotateNotify and Prune.
+type LifecyclePolicy struct {
+	// MaxKeep is the maximum number of versions kept in the vault (>= 1).
+	MaxKeep int
+	// TTL is the maximum active age before the Hub triggers rotation.
+	// Zero disables periodic expiry rotation.
+	TTL time.Duration
+	// GraceTTL is how long retired versions may remain before deletion.
+	// Optional (0 allowed) when MaxKeep == 1; required (> 0) when
+	// MaxKeep > 1.
+	GraceTTL time.Duration
 }
 
-// OpAdaptor is the module-adaptor role: the only external party allowed
-// to see plaintext, inside the execution scope of the Hub. Backends
-// receive finished results only, never raw material.
+// OpAdaptor is the module-adaptor role: the sole gateway between BE and
+// secret-backed operations, and the only external party allowed to see
+// plaintext inside the Hub's execution scope. Every declaration is
+// mandatory and enforced at compile time.
 type OpAdaptor interface {
-	// Name is the registry key used by Hub.Execute.
+	// Name is the unique registry key for this module adaptor.
 	Name() string
+	// Ref is the exclusive secret Ref owned by this module adaptor.
+	// Duplicate Refs across distinct modules fail closed at RegisterOp.
+	Ref() Ref
+	// SecretSpec declares the required entropy and encoding generated by
+	// the Hub for this module.
+	SecretSpec() SecretSpec
+	// Lifecycle declares MaxKeep, TTL, and GraceTTL enforced by the Hub.
+	Lifecycle() LifecyclePolicy
 	// Run receives plain as a locked Buffer (read via plain.Reveal,
-	// scoped) and in as non-secret caller input. It must return a
-	// finished result, never raw plaintext.
+	// scoped) and in as non-secret input for one OpCall. It must be
+	// stateless and concurrency-safe, and must return a finished result,
+	// never raw plaintext.
 	Run(ctx context.Context, plain *Buffer, in []byte) ([]byte, error)
-}
-
-// CryptoAdaptor is the pluggable crypto capability serving the Hub's own
-// envelope only (DEK wrapping, key derivation): KMS, RSA-wrap, or
-// Argon2id providers plug in here while the core stays stdlib-only.
-// Derivations run inside a Spot claim so they respect the locked RAM
-// budget.
-type CryptoAdaptor interface {
-	// WrapDEK wraps a 32-byte DEK for the envelope provider mode.
-	WrapDEK(ctx context.Context, dek []byte) (wrapped []byte, err error)
-	// UnwrapDEK recovers a DEK from its wrapped form.
-	UnwrapDEK(ctx context.Context, wrapped []byte) ([]byte, error)
-	// KDF derives length bytes of key material from ikm and salt
-	// (e.g. Argon2id); parameters are owned by the implementation.
-	KDF(ctx context.Context, salt, ikm []byte, length int) ([]byte, error)
 }
 
 // Generator produces a fresh secret value as a locked Buffer for

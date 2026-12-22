@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/maulana-12/secret-plugable-adaptor/internal/envelope"
 	"github.com/maulana-12/secret-plugable-adaptor/internal/locked"
@@ -34,11 +35,11 @@ func (s subscription) matches(evRef Ref) bool {
 	return s.ref.Adaptor == "" || s.ref.Adaptor == evRef.Adaptor
 }
 
-// Hub is the guardian of secrets and the generic execution sandbox. It
-// owns the adaptor registry, the ciphertext-only cache, and the envelope
-// keys: backends only move opaque spa1 ciphertext, plaintext is opened
-// exclusively inside locked RAM, and consumers receive finished results
-// only — never raw material.
+// Hub is the guardian of secrets and the execution enclave. It owns the
+// vault and module registries, the ciphertext-only cache, secret
+// generation, spa1 envelope keys, and lifecycle enforcement. Backends
+// move opaque spa1 ciphertext only; BE communicates exclusively with
+// module adaptors via OpCall.
 type Hub struct {
 	mu     sync.RWMutex
 	reg    *registry
@@ -102,12 +103,18 @@ func (h *Hub) Register(a Adaptor) error {
 	return h.reg.register(a)
 }
 
-// RegisterOp stores an operation adaptor; duplicate names are rejected.
-func (h *Hub) RegisterOp(o OpAdaptor) error {
+// RegisterOp validates and stores a module adaptor along with its unique
+// Ref, mandatory SecretSpec, and mandatory LifecyclePolicy. It returns an
+// exclusive OpRunner bound permanently to that module and its Ref.
+func (h *Hub) RegisterOp(o OpAdaptor) (OpRunner, error) {
 	if err := h.closedErr(); err != nil {
-		return err
+		return nil, err
 	}
-	return h.reg.registerOp(o)
+	entry, err := h.reg.registerOp(o)
+	if err != nil {
+		return nil, err
+	}
+	return &opRunner{hub: h, name: entry.name}, nil
 }
 
 // SetDefault marks a registered adaptor as the default for Refs that do
@@ -124,67 +131,130 @@ func (h *Hub) Default() string {
 	return h.reg.Default()
 }
 
-// Execute resolves ref, opens the envelope inside locked RAM (cache hit
-// first, backend Get on miss), runs the registered OpAdaptor in its
-// scoped reveal window with panic-safe wipe, and returns the finished
-// result only. The plaintext buffer is destroyed when Run returns, even
-// on panic: a retained reference reads destroyed memory (fail-closed).
-func (h *Hub) Execute(ctx context.Context, ref Ref, op string, in []byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// execOpCall executes one single-use OpCall for the named module adaptor,
+// opening its exclusive Ref inside locked RAM, invoking Run, wiping the
+// plaintext buffer in defer (including on panic), and committing the
+// result exclusively into call.
+func (h *Hub) execOpCall(opName string, call *OpCall) error {
+	if call == nil {
+		return fmt.Errorf("secret: nil op call")
+	}
+	if !call.claim() {
+		return ErrCallAlreadyExecuted
+	}
+
+	var outRes OpResult
+	var outErr error
+	defer func() {
+		call.finish(outRes, outErr)
+	}()
+
+	if err := call.ctx.Err(); err != nil {
+		outErr = err
+		return outErr
 	}
 	if err := h.closedErr(); err != nil {
-		return nil, err
+		outErr = err
+		return outErr
 	}
 
+	entry, err := h.reg.resolveOp(opName)
+	if err != nil {
+		outErr = err
+		return outErr
+	}
+	ref := entry.ref
 	adaptor, err := h.reg.resolve(ref)
 	if err != nil {
-		return nil, err
+		outErr = err
+		return outErr
 	}
-	opImpl, err := h.reg.resolveOp(op)
-	if err != nil {
-		return nil, err
-	}
+	// Normalize cache keys to the resolved adaptor name so empty-adaptor
+	// modules and Rotate/RotateNotify/Relay always share one cache entry.
+	cacheRef := Ref{Adaptor: adaptor.Name(), Key: ref.Key, Version: ref.Version}
 
-	entry, hit := h.cache.get(ref)
+	cached, hit := h.cache.get(cacheRef)
 	var blob []byte
 	var version string
 	if hit {
-		blob = entry.ciphertext
-		version = entry.version
+		blob = cached.ciphertext
+		version = cached.version
 	} else {
-		blob, err = adaptor.Get(ctx, ref)
+		blob, err = adaptor.Get(call.ctx, cacheRef)
 		if err != nil {
-			return nil, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(ref), adaptor.Name(), err)
+			outErr = fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(cacheRef), adaptor.Name(), err)
+			return outErr
 		}
-		version = ref.Version
+		version = cacheRef.Version
+		if version == "" {
+			if cs, ok := h.reg.capabilitiesFor(adaptor.Name()); ok && cs.versionStore != nil {
+				if infos, verr := cs.versionStore.ListVersions(call.ctx, cacheRef); verr == nil && len(infos) > 0 {
+					version = infos[len(infos)-1].ID
+				}
+			}
+		}
 	}
 
-	breakGlass := h.isPlaintextRef(adaptor.Name(), ref)
-	var plain *Buffer
-	var keyID string
-	if breakGlass {
-		plain, keyID, err = h.plainFromRaw(blob)
-	} else {
-		plain, keyID, err = h.openEnvelope(blob, ref)
-	}
+	plain, keyID, err := h.openEnvelope(blob, cacheRef)
 	if err != nil {
-		return nil, err
+		outErr = err
+		return outErr
 	}
 	defer func() { _ = plain.Destroy() }() // panic-safe wipe
 
 	if !hit {
-		if err := h.cache.put(ref, version, keyID, blob, breakGlass); err != nil {
-			return nil, fmt.Errorf("secret: %s: cache: %w", formatRef(ref), err)
+		if err := h.cache.put(cacheRef, version, keyID, blob); err != nil {
+			outErr = fmt.Errorf("secret: %s: cache: %w", formatRef(cacheRef), err)
+			return outErr
 		}
 	}
-	h.trackRef(adaptor.Name(), ref.Key)
+	h.trackRef(adaptor.Name(), cacheRef.Key)
 
-	result, runErr := runOp(ctx, opImpl, plain, in)
+	result, runErr := runOp(call.ctx, entry.name, entry.op, plain, call.in)
 	if runErr != nil {
-		return nil, runErr
+		outErr = runErr
+		return outErr
 	}
-	return result, nil
+	safeOut, checkErr := validateAndCloneOpOutput(entry.name, plain, result)
+	if checkErr != nil {
+		outErr = checkErr
+		return outErr
+	}
+	outRes = OpResult{
+		SecretVersion: version,
+		Out:           safeOut,
+	}
+	return nil
+}
+
+// validateAndCloneOpOutput verifies BEFORE plain is unmapped that the
+// module output neither aliases the locked plaintext buffer (which would
+// SIGSEGV after Destroy) nor contains the raw plaintext bytes, then
+// returns an isolated copy for OpCall.
+func validateAndCloneOpOutput(opName string, plain *Buffer, result []byte) ([]byte, error) {
+	if len(result) == 0 {
+		return nil, nil
+	}
+	var out []byte
+	if err := plain.Reveal(func(raw []byte) error {
+		if len(raw) > 0 {
+			rawStart := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
+			rawEnd := rawStart + uintptr(len(raw))
+			resStart := uintptr(unsafe.Pointer(unsafe.SliceData(result)))
+			resEnd := resStart + uintptr(len(result))
+			if resStart < rawEnd && rawStart < resEnd {
+				return fmt.Errorf("secret: op %q output aliases plaintext buffer", opName)
+			}
+			if bytes.Contains(result, raw) {
+				return fmt.Errorf("secret: op %q output leaked raw plaintext", opName)
+			}
+		}
+		out = bytes.Clone(result)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // openEnvelope parses the spa1 blob and opens it inside locked RAM,
@@ -218,28 +288,9 @@ func (h *Hub) openEnvelope(blob []byte, ref Ref) (*Buffer, string, error) {
 	return wrapLockedBuffer(lb), hdr.KeyID, nil
 }
 
-// plainFromRaw materializes a break-glass plaintext payload in locked RAM.
-func (h *Hub) plainFromRaw(blob []byte) (*Buffer, string, error) {
-	plain, err := newLockedBuffer(len(blob))
-	if err != nil {
-		return nil, "", err
-	}
-	if err := plain.Reveal(func(raw []byte) error {
-		copy(raw, blob)
-		return nil
-	}); err != nil {
-		_ = plain.Destroy()
-		return nil, "", err
-	}
-	return plain, "", nil
-}
-
 // loadMasterLocked fetches the envelope master key for keyID from the
-// configured provider into locked RAM.
+// configured provider or active keyring into locked RAM.
 func (h *Hub) loadMasterLocked(keyID string) (*locked.Buffer, error) {
-	// Keyring first: after Rewrap the cache holds envelopes sealed under the
-	// new primary (or retired dual-read keys) that the single KeyProvider
-	// does not serve. resolveForOpen returns a locked CLONE the caller owns.
 	h.mu.RLock()
 	ring := h.ring
 	h.mu.RUnlock()
@@ -270,16 +321,6 @@ func (h *Hub) loadMasterLocked(keyID string) (*locked.Buffer, error) {
 	return lb, nil
 }
 
-// isPlaintextRef reports whether the break-glass plaintext policy covers
-// the ref.
-func (h *Hub) isPlaintextRef(adaptorName string, ref Ref) bool {
-	if _, ok := h.cfg.plaintextRefs[plaintextRefKey(adaptorName, ref.Key)]; ok {
-		return true
-	}
-	_, ok := h.cfg.plaintextRefs[plaintextRefKey("", ref.Key)]
-	return ok
-}
-
 // Refresh forces a re-pull of ref: the cache entry is invalidated, the
 // backend is queried, and the fresh ciphertext replaces the entry.
 // changed reports whether the value differs from what was cached before
@@ -296,67 +337,39 @@ func (h *Hub) Refresh(ctx context.Context, ref Ref) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-
-	oldEntry, hadOld := h.cache.get(ref)
-	h.cache.invalidate(ref)
-
-	blob, err := adaptor.Get(ctx, ref)
+	canonKey, err := envelope.CanonicalKey(ref.Key)
 	if err != nil {
-		return false, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(ref), adaptor.Name(), err)
+		return false, fmt.Errorf("secret: refresh key: %w", err)
+	}
+	cacheRef := Ref{Adaptor: adaptor.Name(), Key: canonKey, Version: ref.Version}
+
+	oldEntry, hadOld := h.cache.get(cacheRef)
+	h.cache.invalidate(cacheRef)
+
+	blob, err := adaptor.Get(ctx, cacheRef)
+	if err != nil {
+		return false, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(cacheRef), adaptor.Name(), err)
 	}
 
-	breakGlass := h.isPlaintextRef(adaptor.Name(), ref)
-	version := ref.Version
-	keyID := ""
-	if !breakGlass {
-		hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
-		if err != nil {
-			return false, fmt.Errorf("secret: %s: %w", formatRef(ref), translateEnvelopeError(err))
-		}
-		keyID = hdr.KeyID
+	hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
+	if err != nil {
+		return false, fmt.Errorf("secret: %s: %w", formatRef(cacheRef), translateEnvelopeError(err))
 	}
-	if cs, ok := h.reg.capabilitiesFor(adaptor.Name()); ok && cs.versioner != nil {
-		if v, verr := cs.versioner.Version(ctx, ref); verr == nil {
-			version = v
+	version := cacheRef.Version
+	if version == "" {
+		if cs, ok := h.reg.capabilitiesFor(adaptor.Name()); ok && cs.versionStore != nil {
+			if infos, verr := cs.versionStore.ListVersions(ctx, cacheRef); verr == nil && len(infos) > 0 {
+				version = infos[len(infos)-1].ID
+			}
 		}
 	}
-	if err := h.cache.put(ref, version, keyID, blob, breakGlass); err != nil {
-		return false, fmt.Errorf("secret: %s: cache: %w", formatRef(ref), err)
+	if err := h.cache.put(cacheRef, version, hdr.KeyID, blob); err != nil {
+		return false, fmt.Errorf("secret: %s: cache: %w", formatRef(cacheRef), err)
 	}
-	h.trackRef(adaptor.Name(), ref.Key)
+	h.trackRef(adaptor.Name(), cacheRef.Key)
 
 	changed := hadOld && !bytes.Equal(oldEntry.ciphertext, blob)
 	return changed, nil
-}
-
-// Envelope returns the opaque bytes stored for ref, fetched straight
-// from the backend adaptor without parsing, opening, or caching them.
-// Zero-plaintext holds by construction: for normal refs the result is
-// the untouched spa1 ciphertext envelope, suitable for inspection,
-// backup, and migration tooling (paired with Relay). For break-glass
-// plaintext-policy refs the backend value may be raw plaintext — the
-// Hub does not inspect or redact it; callers must treat the result as
-// opaque and must never log or display it without explicit operator
-// intent (the CLI get subcommand enforces this with a double
-// confirmation).
-func (h *Hub) Envelope(ctx context.Context, ref Ref) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := h.closedErr(); err != nil {
-		return nil, err
-	}
-
-	adaptor, err := h.reg.resolve(ref)
-	if err != nil {
-		return nil, err
-	}
-	blob, err := adaptor.Get(ctx, ref)
-	if err != nil {
-		return nil, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(ref), adaptor.Name(), err)
-	}
-	h.trackRef(adaptor.Name(), ref.Key)
-	return blob, nil
 }
 
 // Subscribe registers a metadata-only event listener for ref (key match;
@@ -391,8 +404,7 @@ func (h *Hub) Subscribe(ref Ref, fn func(Event)) (unsubscribe func()) {
 }
 
 // dispatchEvent fans an event out to matching subscribers, one at a
-// time, bounded per call and panic-recovered. The rotation watcher loop
-// (watcher, poller, notify, webhook) feeds events here.
+// time, bounded per call and panic-recovered.
 func (h *Hub) dispatchEvent(ev Event) {
 	h.subsMu.Lock()
 	subs := make([]subscription, len(h.subs))
@@ -463,13 +475,13 @@ func (h *Hub) Close() error {
 	return nil
 }
 
-// runOp invokes the operation adaptor, converting panics into errors
-// after the caller-side wipe deferred in Execute.
-func runOp(ctx context.Context, op OpAdaptor, plain *Buffer, in []byte) (result []byte, err error) {
+// runOp invokes the module adaptor, converting panics into static errors
+// (never formatting the raw panic value, which could contain secret bytes).
+func runOp(ctx context.Context, opName string, op OpAdaptor, plain *Buffer, in []byte) (result []byte, err error) {
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
 			result = nil
-			err = fmt.Errorf("secret: op %q panicked: %v", op.Name(), r)
+			err = fmt.Errorf("secret: op %q panicked", opName)
 		}
 	}()
 	return op.Run(ctx, plain, in)

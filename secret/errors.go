@@ -2,9 +2,9 @@
 // Adaptor: the Hub, adaptor capability interfaces, and core value types.
 //
 // The package is 100% Go standard library. Plaintext never crosses this
-// API: backends only move opaque envelope ciphertext, and consumption
-// happens exclusively through Hub.Execute or the built-in generic crypto
-// operations.
+// API: backends only move opaque envelope ciphertext, BE communicates
+// strictly through module adaptors via OpCall, and the Hub owns secret
+// generation, sealing, enclave isolation, and lifecycle enforcement.
 package secret
 
 import "errors"
@@ -34,13 +34,25 @@ var (
 	// not registered.
 	ErrAdaptorNotFound = errors.New("secret: adaptor not found")
 
-	// ErrOpNotFound is returned when Execute references an operation name
+	// ErrSecretNotFound is returned by vault Adaptor.Get and
+	// VersionStore.ListVersions when a secret key does not exist yet.
+	// Hub lifecycle checks distinguish ErrSecretNotFound (safe initial Put)
+	// from operational errors (fail closed).
+	ErrSecretNotFound = errors.New("secret: secret not found")
+
+	// ErrOpNotFound is returned when an operation references a module name
 	// that has not been registered via RegisterOp.
 	ErrOpNotFound = errors.New("secret: operation not found")
 
 	// ErrDuplicateOp is returned when RegisterOp is called with a name
 	// that is already registered.
 	ErrDuplicateOp = errors.New("secret: operation already registered")
+
+	// ErrDuplicateModuleRef is returned when RegisterOp is called with a
+	// Ref that is already owned by another registered module adaptor.
+	// Each module owns one exclusive Ref; merging rules across modules
+	// is forbidden.
+	ErrDuplicateModuleRef = errors.New("secret: module ref already registered")
 
 	// ErrBufferDestroyed is returned when a locked Buffer is used after
 	// Destroy. Fail-closed: destroyed material is never resurrected.
@@ -66,28 +78,31 @@ var (
 	// verification, e.g. ciphertext transplanted across keys.
 	ErrAADVerifyFailed = errors.New("secret: envelope AAD verification failed")
 
-	// ErrPrunerNotSupported is returned when retention enforcement targets
-	// an adaptor that does not implement the optional Pruner capability.
-	ErrPrunerNotSupported = errors.New("secret: adaptor does not implement Pruner")
+	// ErrVersionStoreNotSupported is returned when lifecycle evaluation
+	// (TTL/GraceTTL/MaxKeep pruning) targets a vault adaptor that does not
+	// implement the optional VersionStore capability.
+	ErrVersionStoreNotSupported = errors.New("secret: adaptor does not implement VersionStore")
 
-	// ErrRetentionPolicyNotConfigured is returned when retention enforcement
-	// is requested but no targeted Pruner module adaptor declares an active
-	// RetentionPolicy.
-	// Deletion is irreversible, so the policy must come from explicit
-	// configuration, never from an ad-hoc call.
-	ErrRetentionPolicyNotConfigured = errors.New("secret: max-versions retention policy not configured")
-
-	// ErrInvalidVersionOrder is returned when Pruner.ListVersions reports
-	// CreatedAt timestamps that go backwards against the oldest-first
-	// contract. The Hub fails closed without deleting anything.
+	// ErrInvalidVersionOrder is returned when VersionStore.ListVersions
+	// reports CreatedAt timestamps that go backwards against the
+	// oldest-first contract. The Hub fails closed without deleting anything.
 	ErrInvalidVersionOrder = errors.New("secret: version list is not ordered oldest first")
 
+	// ErrUnknownVersionAge is returned when TTL evaluation encounters a
+	// latest version with a zero CreatedAt timestamp. The Hub fails closed
+	// rather than guessing secret age.
+	ErrUnknownVersionAge = errors.New("secret: latest version has unknown creation time")
+
 	// ErrInvalidSecretSpec is returned when a module adaptor declares a
-	// malformed SecretSpec (or a Generator is requested for one).
+	// missing or malformed SecretSpec (or a Generator is requested for one).
 	ErrInvalidSecretSpec = errors.New("secret: invalid module secret spec")
 
-	// ErrSecretSpecConflict is returned when one rotation is resolved against
-	// multiple module adaptors whose declared SecretSpecs cannot be combined
-	// (different storage formats).
-	ErrSecretSpecConflict = errors.New("secret: module secret specs conflict")
+	// ErrInvalidLifecyclePolicy is returned when a module adaptor declares
+	// an invalid LifecyclePolicy (e.g. MaxKeep < 1, negative TTL/GraceTTL,
+	// or missing GraceTTL when MaxKeep > 1).
+	ErrInvalidLifecyclePolicy = errors.New("secret: invalid module lifecycle policy")
+
+	// ErrCallAlreadyExecuted is returned when the same OpCall instance is
+	// submitted to Exec more than once. Each OpCall is single-use.
+	ErrCallAlreadyExecuted = errors.New("secret: op call already executed")
 )

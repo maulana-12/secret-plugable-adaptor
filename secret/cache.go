@@ -18,8 +18,7 @@ const (
 )
 
 // ErrPlaintextCacheRejected is returned when an attempt is made to store a
-// non-enveloped payload in the ciphertext cache without an explicit plaintext
-// break-glass policy.
+// non-enveloped payload in the ciphertext cache.
 var ErrPlaintextCacheRejected = errors.New("secret: plaintext payload rejected by ciphertext cache")
 
 type cacheKey struct {
@@ -62,8 +61,7 @@ type cacheStats struct {
 
 // ciphertextCache is a bounded TTL+LRU heap cache storing opaque spa1
 // ciphertext envelopes and metadata ({ref, version, ciphertext, keyid, fetchedAt}).
-// Plaintext never enters this cache unless explicitly authorized via break-glass
-// RefPolicy.Plaintext.
+// Plaintext never enters this cache.
 type ciphertextCache struct {
 	mu         sync.Mutex
 	maxEntries int
@@ -125,12 +123,12 @@ func (c *ciphertextCache) get(ref Ref) (cacheEntry, bool) {
 }
 
 // put inserts or updates a ciphertext envelope entry for ref.
-// Rejects payloads lacking the "spa1|" envelope prefix unless allowPlaintext is true.
-func (c *ciphertextCache) put(ref Ref, version, keyID string, ciphertext []byte, allowPlaintext bool) error {
+// Rejects payloads lacking the "spa1|" envelope prefix.
+func (c *ciphertextCache) put(ref Ref, version, keyID string, ciphertext []byte) error {
 	if len(ciphertext) == 0 {
 		return fmt.Errorf("%w: empty payload", ErrPlaintextCacheRejected)
 	}
-	if !allowPlaintext && !envelope.IsEnvelope(ciphertext) {
+	if !envelope.IsEnvelope(ciphertext) {
 		return ErrPlaintextCacheRejected
 	}
 	if !c.enabled() {
@@ -180,11 +178,11 @@ func (c *ciphertextCache) put(ref Ref, version, keyID string, ciphertext []byte,
 	return nil
 }
 
-// replace atomically updates the cached entry for ref (used by notify, Refresh,
-// Rotate, and rewrap) and invalidates any stale "latest" alias when a pinned
-// version is replaced.
-func (c *ciphertextCache) replace(ref Ref, version, keyID string, ciphertext []byte, allowPlaintext bool) error {
-	if err := c.put(ref, version, keyID, ciphertext, allowPlaintext); err != nil {
+// replace atomically updates the cached entry for ref (used by Refresh,
+// Rotate, RotateNotify, and rewrap) and invalidates any stale "latest"
+// alias when a pinned version is replaced.
+func (c *ciphertextCache) replace(ref Ref, version, keyID string, ciphertext []byte) error {
+	if err := c.put(ref, version, keyID, ciphertext); err != nil {
 		return err
 	}
 	if ref.Version != "" && c.enabled() {
