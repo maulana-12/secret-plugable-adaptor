@@ -59,7 +59,9 @@ func (b *Buffer) unwrapLocked() *locked.Buffer {
 
 // Reveal grants scoped read/write access to the locked payload slice without
 // copying it onto the Go heap. Callers must not retain raw after fn returns.
-// Returns ErrBufferDestroyed if the buffer is nil or has already been destroyed.
+// fn must not call Destroy (or any other write-locking method) on the same
+// buffer: Reveal holds the read lock and Destroy would deadlock. Returns
+// ErrBufferDestroyed if the buffer is nil or has already been destroyed.
 func (b *Buffer) Reveal(fn func(raw []byte) error) error {
 	if b == nil || b.inner == nil {
 		return ErrBufferDestroyed

@@ -66,9 +66,15 @@ func applyHubOptions(opts []Option) (hubConfig, error) {
 }
 
 // WithCache sets the ciphertext cache bounds; maxEntries <= 0 disables
-// caching entirely. Defaults: 1024 entries, 5 minute TTL.
+// caching entirely and ttl == 0 disables expiry (entries live until LRU
+// eviction or invalidation). A negative ttl fails closed instead of
+// silently degrading into an expiry-less cache. Defaults: 1024 entries,
+// 5 minute TTL.
 func WithCache(maxEntries int, ttl time.Duration) Option {
 	return func(c *hubConfig) error {
+		if ttl < 0 {
+			return fmt.Errorf("secret: cache ttl must be >= 0, got %v", ttl)
+		}
 		c.cacheMaxEntries = maxEntries
 		c.cacheTTL = ttl
 		return nil

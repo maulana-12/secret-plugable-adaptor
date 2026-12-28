@@ -25,6 +25,15 @@ const (
 	// DefaultMaxPayloadSize is the default 1 MiB ceiling for secret payloads.
 	DefaultMaxPayloadSize = 1 << 20
 
+	// MaxKeyIDLen bounds envelope key identifiers so header fields cannot
+	// grow without bound (the blob pre-check below relies on it).
+	MaxKeyIDLen = 128
+
+	// maxEnvelopeHeaderSlack is the generous byte budget reserved for
+	// header fields (magic, version, keyid, dekwrap, separators) on top of
+	// the base64-encoded nonce+ciphertext+tag in the blob pre-check.
+	maxEnvelopeHeaderSlack = 4096
+
 	fieldSeparator = "|"
 	fieldCount     = 7
 )
@@ -57,10 +66,6 @@ var (
 // KeyResolver looks up a master key in locked RAM by key ID.
 // Callers retain ownership of the returned *locked.Buffer unless documented otherwise.
 type KeyResolver func(keyID string) (*locked.Buffer, error)
-
-// DEKUnwrapper unwraps a provider-wrapped DEK into a 32-byte locked Buffer.
-// OpenWithDEK destroys the returned DEK buffer once decryption completes.
-type DEKUnwrapper func(keyID string, wrappedDEK []byte) (*locked.Buffer, error)
 
 // Header carries parsed metadata from an spa1 envelope without decrypting the payload.
 type Header struct {
@@ -136,10 +141,20 @@ func validateKeyID(keyID string) (string, error) {
 	if trimmed == "" || trimmed != keyID {
 		return "", ErrInvalidKeyID
 	}
+	if len(trimmed) > MaxKeyIDLen {
+		return "", fmt.Errorf("%w: key id %d chars exceeds cap %d", ErrInvalidKeyID, len(trimmed), MaxKeyIDLen)
+	}
 	if strings.ContainsAny(trimmed, "|\r\n\x00") {
 		return "", ErrInvalidKeyID
 	}
 	return trimmed, nil
+}
+
+// maxEnvelopeBlobLen bounds the wire size of a valid envelope whose
+// ciphertext payload is at most maxPayload bytes: base64url(nonce),
+// base64url(ciphertext), and base64url(tag) plus a generous header slack.
+func maxEnvelopeBlobLen(maxPayload int) int {
+	return (maxPayload*4+2)/3 + maxEnvelopeHeaderSlack
 }
 
 type parsedEnvelope struct {
@@ -152,6 +167,13 @@ type parsedEnvelope struct {
 func parseEnvelope(blob []byte, maxPayload int) (parsedEnvelope, error) {
 	if len(blob) == 0 {
 		return parsedEnvelope{}, fmt.Errorf("%w: empty blob", ErrInvalidEnvelope)
+	}
+	// Bound the raw blob BEFORE any allocation-heavy parsing: a valid
+	// envelope cannot exceed base64(nonce+ct+tag) plus header slack, so a
+	// corrupted or hostile oversized blob fails closed immediately instead
+	// of materializing heap copies of arbitrary size (audit 2026-12-28).
+	if len(blob) > maxEnvelopeBlobLen(maxPayload) {
+		return parsedEnvelope{}, fmt.Errorf("%w: blob %d bytes exceeds cap %d", ErrPayloadTooLarge, len(blob), maxEnvelopeBlobLen(maxPayload))
 	}
 	parts := strings.Split(string(blob), fieldSeparator)
 	if len(parts) != fieldCount {
@@ -261,34 +283,6 @@ func deriveHKDFEnclave(masterKey *locked.Buffer, keyID, canonicalKey string) (*l
 	return enc, nil
 }
 
-// enclaveFromDEKBuffer constructs a locked Enclave from a 32-byte locked DEK buffer
-// without leaving key material on the Go heap.
-func enclaveFromDEKBuffer(dek *locked.Buffer) (*locked.Enclave, error) {
-	if dek == nil || dek.IsDestroyed() {
-		return nil, locked.ErrBufferDestroyed
-	}
-	if dek.Len() != locked.EnclaveKeySize {
-		return nil, fmt.Errorf("%w: got %d bytes, want %d", locked.ErrInvalidKeySize, dek.Len(), locked.EnclaveKeySize)
-	}
-
-	var enc *locked.Enclave
-	err := dek.Reveal(func(dekRaw []byte) error {
-		tmp := make([]byte, len(dekRaw))
-		copy(tmp, dekRaw)
-		// locked.NewEnclave wipes tmp unconditionally before returning.
-		e, err := locked.NewEnclave(tmp)
-		if err != nil {
-			return err
-		}
-		enc = e
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return enc, nil
-}
-
 func formatSealedBuffer(sealed *locked.Buffer, keyID string, wrappedDEK []byte) ([]byte, error) {
 	var encoded string
 	err := sealed.Reveal(func(raw []byte) error {
@@ -359,46 +353,6 @@ func Seal(plain *locked.Buffer, canonicalKey, keyID string, masterKey *locked.Bu
 	return formatSealedBuffer(sealedBuf, validKeyID, nil)
 }
 
-// SealWithDEK encrypts plain (in locked RAM) into an spa1 envelope using a
-// caller-supplied 32-byte DEK (in locked RAM) and its provider-wrapped DEK bytes.
-func SealWithDEK(plain *locked.Buffer, canonicalKey, keyID string, dek *locked.Buffer, wrappedDEK []byte, opts ...Option) ([]byte, error) {
-	cfg, err := applyOptions(opts)
-	if err != nil {
-		return nil, err
-	}
-	if plain == nil || plain.IsDestroyed() {
-		return nil, locked.ErrBufferDestroyed
-	}
-	if plain.Len() > cfg.maxPayload {
-		return nil, fmt.Errorf("%w: %d bytes exceeds cap %d", ErrPayloadTooLarge, plain.Len(), cfg.maxPayload)
-	}
-	if len(wrappedDEK) == 0 {
-		return nil, fmt.Errorf("%w: wrappedDEK cannot be empty in provider mode", ErrInvalidEnvelope)
-	}
-	canonKey, err := CanonicalKey(canonicalKey)
-	if err != nil {
-		return nil, err
-	}
-	validKeyID, err := validateKeyID(keyID)
-	if err != nil {
-		return nil, err
-	}
-
-	enc, err := enclaveFromDEKBuffer(dek)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = enc.Close() }()
-
-	sealedBuf, err := enc.Seal(plain, []byte(canonKey))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = sealedBuf.Destroy() }()
-
-	return formatSealedBuffer(sealedBuf, validKeyID, wrappedDEK)
-}
-
 func openParsed(parsed parsedEnvelope, canonKey string, enc *locked.Enclave) (*locked.Buffer, error) {
 	totalLen := len(parsed.nonce) + len(parsed.ciphertext) + len(parsed.tag)
 	sealedBuf, err := locked.New(totalLen)
@@ -443,7 +397,7 @@ func Open(blob []byte, canonicalKey string, resolveKey KeyResolver, opts ...Opti
 		return nil, err
 	}
 	if parsed.header.IsWrappedDEK() {
-		return nil, fmt.Errorf("%w: envelope carries wrapped DEK; use OpenWithDEK", ErrInvalidEnvelope)
+		return nil, fmt.Errorf("%w: envelope carries wrapped DEK; wrapped-DEK provider mode is not supported by this build", ErrInvalidEnvelope)
 	}
 	if resolveKey == nil {
 		return nil, fmt.Errorf("%w: nil key resolver for %q", ErrKeyNotFound, parsed.header.KeyID)
@@ -466,47 +420,6 @@ func Open(blob []byte, canonicalKey string, resolveKey KeyResolver, opts ...Opti
 	return openParsed(parsed, canonKey, enc)
 }
 
-// OpenWithDEK parses a provider-mode spa1 envelope, unwraps its DEK into locked
-// RAM via unwrap, verifies AAD == canonicalKey, and returns the plaintext in a
-// new locked Buffer while destroying the unwrapped DEK immediately.
-func OpenWithDEK(blob []byte, canonicalKey string, unwrap DEKUnwrapper, opts ...Option) (*locked.Buffer, error) {
-	cfg, err := applyOptions(opts)
-	if err != nil {
-		return nil, err
-	}
-	canonKey, err := CanonicalKey(canonicalKey)
-	if err != nil {
-		return nil, err
-	}
-	parsed, err := parseEnvelope(blob, cfg.maxPayload)
-	if err != nil {
-		return nil, err
-	}
-	if !parsed.header.IsWrappedDEK() {
-		return nil, fmt.Errorf("%w: envelope has empty dekwrap; use Open", ErrInvalidEnvelope)
-	}
-	if unwrap == nil {
-		return nil, fmt.Errorf("%w: nil DEK unwrapper for %q", ErrKeyNotFound, parsed.header.KeyID)
-	}
-
-	dekBuf, err := unwrap(parsed.header.KeyID, parsed.header.WrappedDEK)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrKeyNotFound, err)
-	}
-	if dekBuf == nil {
-		return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, parsed.header.KeyID)
-	}
-	defer func() { _ = dekBuf.Destroy() }()
-
-	enc, err := enclaveFromDEKBuffer(dekBuf)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = enc.Close() }()
-
-	return openParsed(parsed, canonKey, enc)
-}
-
 // Rewrap re-encrypts an existing HKDF-mode spa1 envelope from its current key ID
 // to newKeyID + newMasterKey inside locked RAM without touching any backend.
 // The intermediate locked plaintext buffer is wiped unconditionally before return.
@@ -518,16 +431,4 @@ func Rewrap(blob []byte, canonicalKey string, resolveOld KeyResolver, newKeyID s
 	defer func() { _ = plainBuf.Destroy() }()
 
 	return Seal(plainBuf, canonicalKey, newKeyID, newMasterKey, opts...)
-}
-
-// RewrapWithDEK re-encrypts a provider-mode spa1 envelope under a fresh DEK and
-// wrappedDEK inside locked RAM, wiping the intermediate plaintext buffer on return.
-func RewrapWithDEK(blob []byte, canonicalKey string, unwrapOld DEKUnwrapper, newKeyID string, newDEK *locked.Buffer, newWrappedDEK []byte, opts ...Option) ([]byte, error) {
-	plainBuf, err := OpenWithDEK(blob, canonicalKey, unwrapOld, opts...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = plainBuf.Destroy() }()
-
-	return SealWithDEK(plainBuf, canonicalKey, newKeyID, newDEK, newWrappedDEK, opts...)
 }

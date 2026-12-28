@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/maulana-12/secret-plugable-adaptor/internal/envelope"
 )
 
 // EnvelopeKeySize is the required AES-256 master key size in bytes.
@@ -50,10 +53,17 @@ func wipeKeySlice(b []byte) {
 	}
 }
 
+// validateProviderKeyID validates a provider key ID with the same charset
+// and length constraints the spa1 envelope enforces (envelope.MaxKeyIDLen),
+// so an oversized ID fails closed at provider construction instead of at
+// the first Seal/Open (audit 2026-12-28 follow-up: gate symmetry).
 func validateProviderKeyID(keyID string) (string, error) {
 	trimmed := strings.TrimSpace(keyID)
 	if trimmed == "" || trimmed != keyID {
 		return "", fmt.Errorf("%w: key id must be non-empty without leading/trailing whitespace", ErrInvalidKeyProvider)
+	}
+	if len(trimmed) > envelope.MaxKeyIDLen {
+		return "", fmt.Errorf("%w: key id %d chars exceeds cap %d", ErrInvalidKeyProvider, len(trimmed), envelope.MaxKeyIDLen)
 	}
 	if strings.ContainsAny(trimmed, "|\r\n\x00") {
 		return "", fmt.Errorf("%w: key id contains forbidden delimiter or control characters", ErrInvalidKeyProvider)
@@ -123,8 +133,10 @@ func (p *FileKeyProvider) Path() string {
 	return p.path
 }
 
-// Load verifies file type and 0600/0400 permissions, reads the keyfile, loads
-// the key into a locked Buffer, and wipes temporary heap buffers before returning.
+// Load rejects symlinks via Lstat (symlinked keyfiles are never trusted),
+// then stats the opened handle so the regular-file, permission (0600/0400),
+// and size checks apply to the exact inode that is read. It loads the key
+// into a locked Buffer and wipes temporary heap buffers before returning.
 func (p *FileKeyProvider) Load(ctx context.Context) (*Buffer, error) {
 	if p == nil {
 		return nil, fmt.Errorf("%w: nil FileKeyProvider", ErrInvalidKeyProvider)
@@ -135,7 +147,26 @@ func (p *FileKeyProvider) Load(ctx context.Context) (*Buffer, error) {
 		}
 	}
 
-	info, err := os.Lstat(p.path)
+	// Lstat does not follow symlinks: a symlinked keyfile fails closed here.
+	linkInfo, err := os.Lstat(p.path)
+	if err != nil {
+		return nil, fmt.Errorf("secret: stat keyfile %q: %w", p.path, err)
+	}
+	if !linkInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file (mode %v)", ErrInsecureKeyFile, p.path, linkInfo.Mode())
+	}
+
+	f, err := os.Open(p.path)
+	if err != nil {
+		return nil, fmt.Errorf("secret: open keyfile %q: %w", p.path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// Stat the opened handle: type/permission/size checks apply to the inode
+	// actually read, closing the Lstat→ReadFile mode-swap window. Residual
+	// risk: the path may be swapped for a different regular 0600 file between
+	// Lstat and Open; the handle checks still gate what is read.
+	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("secret: stat keyfile %q: %w", p.path, err)
 	}
@@ -152,7 +183,7 @@ func (p *FileKeyProvider) Load(ctx context.Context) (*Buffer, error) {
 		return nil, fmt.Errorf("%w: keyfile %q exceeds %d bytes", ErrInvalidKeyMaterial, p.path, maxKeyFileBytes)
 	}
 
-	raw, err := os.ReadFile(p.path)
+	raw, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("secret: read keyfile %q: %w", p.path, err)
 	}

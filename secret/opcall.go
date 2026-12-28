@@ -66,7 +66,9 @@ func (c *OpCall) finish(res OpResult, err error) {
 
 // WatchResult blocks until this OpCall finishes and invokes fn with the
 // result bound exclusively to this instance. Safe to call before, during,
-// or after Exec finishes (no lost wakeups).
+// or after Exec finishes (no lost wakeups). Exec must be invoked exactly
+// once for this call: a WatchResult on an OpCall that is never Exec'd
+// blocks forever by design (the single-use contract has no timeout).
 func (c *OpCall) WatchResult(fn func(res OpResult, err error)) {
 	if c == nil {
 		if fn != nil {

@@ -212,71 +212,6 @@ func TestEnvelope_RewrapRotation(t *testing.T) {
 	}
 }
 
-func TestEnvelope_WrappedDEKProviderMode(t *testing.T) {
-	rawDEK := make([]byte, 32)
-	if _, err := rand.Read(rawDEK); err != nil {
-		t.Fatalf("rand.Read dek: %v", err)
-	}
-	savedDEK := bytes.Clone(rawDEK)
-	dekBuf, err := locked.NewFromBytes(rawDEK)
-	if err != nil {
-		t.Fatalf("NewFromBytes dek: %v", err)
-	}
-	defer func() { _ = dekBuf.Destroy() }()
-
-	wrappedDEK := []byte("kms-wrapped-dek-ciphertext-bytes")
-	plain := newLockedPlain(t, []byte("provider-mode-secret"))
-
-	blob, err := SealWithDEK(plain, "kms/secret", "kms-k1", dekBuf, wrappedDEK)
-	if err != nil {
-		t.Fatalf("SealWithDEK: %v", err)
-	}
-
-	hdr, err := ParseHeader(blob)
-	if err != nil {
-		t.Fatalf("ParseHeader: %v", err)
-	}
-	if !hdr.IsWrappedDEK() || !bytes.Equal(hdr.WrappedDEK, wrappedDEK) {
-		t.Fatalf("Header.WrappedDEK = %q, want %q", hdr.WrappedDEK, wrappedDEK)
-	}
-
-	// Standard HKDF Open must reject wrapped-DEK envelopes.
-	if _, err := Open(blob, "kms/secret", func(string) (*locked.Buffer, error) { return dekBuf, nil }); !errors.Is(err, ErrInvalidEnvelope) {
-		t.Fatalf("Open on wrapped-DEK envelope = %v, want ErrInvalidEnvelope", err)
-	}
-
-	var returnedDEK *locked.Buffer
-	opened, err := OpenWithDEK(blob, "kms/secret", func(keyID string, wrapped []byte) (*locked.Buffer, error) {
-		if keyID != "kms-k1" || !bytes.Equal(wrapped, wrappedDEK) {
-			return nil, ErrKeyNotFound
-		}
-		b, err := locked.NewFromBytes(bytes.Clone(savedDEK))
-		if err != nil {
-			return nil, err
-		}
-		returnedDEK = b
-		return b, nil
-	})
-	if err != nil {
-		t.Fatalf("OpenWithDEK: %v", err)
-	}
-	defer func() { _ = opened.Destroy() }()
-
-	// OpenWithDEK must destroy the unwrapped DEK buffer immediately after decryption.
-	if returnedDEK == nil || !returnedDEK.IsDestroyed() {
-		t.Fatal("expected OpenWithDEK to destroy unwrapped DEK buffer after use")
-	}
-
-	if err := opened.Reveal(func(raw []byte) error {
-		if string(raw) != "provider-mode-secret" {
-			t.Fatalf("opened = %q, want %q", raw, "provider-mode-secret")
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("opened.Reveal: %v", err)
-	}
-}
-
 func TestEnvelope_PayloadSizeCapAndValidation(t *testing.T) {
 	k1 := newMasterKey(t)
 
@@ -318,5 +253,37 @@ func TestEnvelope_PayloadSizeCapAndValidation(t *testing.T) {
 	}
 	if _, err := ParseHeader([]byte("spa1|99|k1||aa|bb|cc")); !errors.Is(err, ErrUnsupportedVersion) {
 		t.Fatalf("ParseHeader(v99) = %v, want ErrUnsupportedVersion", err)
+	}
+
+	// Oversized key IDs fail closed (header fields must stay bounded).
+	longID := strings.Repeat("k", MaxKeyIDLen+1)
+	if _, err := Seal(medium, "med/blob", longID, k1); !errors.Is(err, ErrInvalidKeyID) {
+		t.Fatalf("Seal(%d-char keyID) = %v, want ErrInvalidKeyID", len(longID), err)
+	}
+}
+
+// TestEnvelope_BlobPreCheckBoundsAllocation proves the parser rejects an
+// oversized blob before any decode/split work: the sentinel is the same
+// ErrPayloadTooLarge, but the failure is pre-checked against the wire-size
+// bound instead of materializing heap copies of arbitrary size first.
+func TestEnvelope_BlobPreCheckBoundsAllocation(t *testing.T) {
+	k1 := newMasterKey(t)
+	plain := newLockedPlain(t, []byte("payload"))
+	blob, err := Seal(plain, "med/blob", "k1", k1)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	// A structurally valid blob at 2x maxPayload exceeds the wire bound and
+	// must fail with ErrPayloadTooLarge (pre-check, before field parsing).
+	huge := make([]byte, 2*DefaultMaxPayloadSize)
+	copy(huge, blob)
+	if _, err := ParseHeader(huge); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("ParseHeader(2MiB blob) = %v, want ErrPayloadTooLarge", err)
+	}
+
+	// A valid envelope still opens (bound leaves room for real headers).
+	if _, err := ParseHeader(blob); err != nil {
+		t.Fatalf("ParseHeader(valid blob) = %v, want nil", err)
 	}
 }

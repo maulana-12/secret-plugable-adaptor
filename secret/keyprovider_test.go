@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,29 @@ func randomKey32(t *testing.T) []byte {
 		t.Fatalf("rand.Read: %v", err)
 	}
 	return k
+}
+
+// TestKeyProviderKeyIDCapMirrorsEnvelope proves provider key IDs are gated
+// with the same length cap the spa1 envelope enforces (audit 2026-12-28
+// follow-up): 128 chars pass at construction, 129 fail closed before any
+// backend or envelope work.
+func TestKeyProviderKeyIDCapMirrorsEnvelope(t *testing.T) {
+	key := randomKey32(t)
+
+	idAtCap := strings.Repeat("k", 128)
+	spOK, err := NewStaticKeyProvider(idAtCap, bytes.Clone(key))
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider(128 chars): %v", err)
+	}
+	defer func() { _ = spOK.Close() }()
+
+	idOverCap := strings.Repeat("k", 129)
+	if _, err := NewStaticKeyProvider(idOverCap, bytes.Clone(key)); !errors.Is(err, ErrInvalidKeyProvider) {
+		t.Fatalf("NewStaticKeyProvider(129 chars) = %v, want ErrInvalidKeyProvider", err)
+	}
+	if _, err := NewFileKeyProvider(idOverCap, "master.key"); !errors.Is(err, ErrInvalidKeyProvider) {
+		t.Fatalf("NewFileKeyProvider(129 chars) = %v, want ErrInvalidKeyProvider", err)
+	}
 }
 
 func TestFileKeyProvider_LoadsRawAndHex0600And0400(t *testing.T) {
