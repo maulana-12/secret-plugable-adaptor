@@ -167,6 +167,7 @@ func (h *Hub) Prune(ctx context.Context, ref Ref, targets ...string) ([]string, 
 		deletedAll = append(deletedAll, deleted...)
 		if err != nil {
 			errs = append(errs, err)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionPrune, t.ref, "", AuditOutcomeFailure, err))
 		}
 	}
 	if err := errors.Join(errs...); err != nil {

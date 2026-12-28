@@ -3,6 +3,7 @@ package secret
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,13 @@ import (
 
 	"github.com/maulana-12/secret-plugable-adaptor/internal/capacity"
 )
+
+// installSpotPool attaches p to the hub (test-only direct field access).
+func installSpotPool(hub *Hub, p *spotPool) {
+	hub.mu.Lock()
+	hub.spot = p
+	hub.mu.Unlock()
+}
 
 // newTinyPool installs a pool with a 1 KiB ceiling and a queue of one so
 // capacity and backpressure paths are testable on any machine.
@@ -36,10 +44,10 @@ func newTinyPool(t *testing.T, hub *Hub) *spotPool {
 		closed:  make(chan struct{}),
 	}
 	p.start.Do(func() { go p.worker() })
-	hubSpotPools.Store(hub, p)
+	installSpotPool(hub, p)
 	t.Cleanup(func() {
 		p.close()
-		hubSpotPools.Delete(hub)
+		installSpotPool(hub, nil)
 	})
 	return p
 }
@@ -75,11 +83,13 @@ func TestSpotClaimReleaseLifecycle(t *testing.T) {
 
 func spotPoolMetrics(t *testing.T, hub *Hub) capacity.MetricsSnapshot {
 	t.Helper()
-	p, ok := hubSpotPools.Load(hub)
-	if !ok {
+	hub.mu.Lock()
+	p := hub.spot
+	hub.mu.Unlock()
+	if p == nil {
 		t.Fatal("hub pool not attached")
 	}
-	return p.(*spotPool).ledger.Metrics().Snapshot()
+	return p.ledger.Metrics().Snapshot()
 }
 
 func TestClaimBlocksUntilRelease(t *testing.T) {
@@ -137,10 +147,10 @@ func TestTryClaimBackgroundPausedHighCPU(t *testing.T) {
 		workers: 1,
 		closed:  make(chan struct{}),
 	}
-	hubSpotPools.Store(hub, p)
+	installSpotPool(hub, p)
 	t.Cleanup(func() {
 		p.close()
-		hubSpotPools.Delete(hub)
+		installSpotPool(hub, nil)
 	})
 
 	// Interactive always attempts the grant path; Background is subject
@@ -260,6 +270,136 @@ func TestSubmitCoalescedQueueFull(t *testing.T) {
 	close(blocker)
 	<-queuedDone
 	wg.Wait()
+}
+
+// TestSpotBackpressureCompletesInflightCall pins the P0-2 contract (audit
+// 2026-12-28) deterministically: the owner backpressure epilogue must
+// complete the inflight call, so a joiner that already loaded it receives
+// ErrCapacityExceeded instead of waiting on a done channel that never
+// closes.
+func TestSpotBackpressureCompletesInflightCall(t *testing.T) {
+	hub, err := newTestHub(t, newTestMaster(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+	p := newTinyPool(t, hub)
+
+	// Simulate the exact owner state at the backpressure branch: its call
+	// is registered in inflight and a joiner is about to wait on it.
+	ownerKey := formatRef(Ref{Key: "contended"}) + "@v1"
+	call := &spotCall{key: ownerKey, done: make(chan struct{})}
+	p.inflight.Store(ownerKey, call)
+
+	// Joiner waits exactly the way SubmitCoalesced joiners do. Whether it
+	// enters wait before or after the rejection, it must observe the error.
+	joinerErr := make(chan error, 1)
+	go func() {
+		_, err := call.wait(context.Background(), p.closed)
+		joinerErr <- err
+	}()
+
+	rejectErr := p.rejectOwner(call, fmt.Errorf("%w: spot queue full", ErrCapacityExceeded))
+	if !errors.Is(rejectErr, ErrCapacityExceeded) {
+		t.Fatalf("rejectOwner err = %v, want ErrCapacityExceeded", rejectErr)
+	}
+	if _, loaded := p.inflight.Load(ownerKey); loaded {
+		t.Fatal("rejected owner call must be deregistered from inflight")
+	}
+	select {
+	case err := <-joinerErr:
+		if !errors.Is(err, ErrCapacityExceeded) {
+			t.Fatalf("joiner err = %v, want ErrCapacityExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("joiner never completed: backpressure must complete the inflight call")
+	}
+}
+
+// TestSubmitCoalescedQueueFullJoinerGetsError exercises the integration:
+// joiners spin on the same key while owners repeatedly hit backpressure.
+// A pre-fix build eventually shows a joiner waiting the full attempt
+// deadline on a doomed call (P0-2); post-fix every attempt fails fast.
+func TestSubmitCoalescedQueueFullJoinerGetsError(t *testing.T) {
+	hub, err := newTestHub(t, newTestMaster(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = hub.Close() }()
+
+	p := newTinyPool(t, hub) // 1 worker, queue cap = 1
+
+	// Occupy the single worker.
+	started := make(chan struct{})
+	blocker := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = hub.SubmitCoalesced(context.Background(), Ref{Key: "blocker"}, "v1", func(_ context.Context) ([]byte, error) {
+			close(started)
+			<-blocker
+			return nil, nil
+		})
+	}()
+	<-started
+
+	// Pre-fill the queue slot so every contended owner deterministically
+	// hits the backpressure branch. The dummy job is completed by the worker
+	// during cleanup (nil fn panic is contained by the worker recovery).
+	dummy := &spotCall{key: "dummy", done: make(chan struct{})}
+	p.queue <- &spotJob{call: dummy, ctx: context.Background()}
+
+	// Parallel joiners spin on the contended key with a short per-attempt
+	// deadline. An attempt that waits the FULL deadline means the joiner
+	// joined a doomed call (the bug); a DeadlineExceeded returned instantly
+	// is the entry-guard straddle and is retried.
+	const (
+		attemptDeadline = 300 * time.Millisecond
+		joiners         = 8
+	)
+	budget := time.Now().Add(2 * time.Second)
+	var hung atomic.Int32
+	var joinerWG sync.WaitGroup
+	for range joiners {
+		joinerWG.Add(1)
+		go func() {
+			defer joinerWG.Done()
+			for time.Now().Before(budget) && hung.Load() == 0 {
+				start := time.Now()
+				attemptCtx, cancel := context.WithTimeout(context.Background(), attemptDeadline)
+				_, err := hub.SubmitCoalesced(attemptCtx, Ref{Key: "contended"}, "v1", func(_ context.Context) ([]byte, error) {
+					return nil, nil
+				})
+				cancel()
+				took := time.Since(start)
+				if errors.Is(err, context.DeadlineExceeded) && took >= attemptDeadline/2 {
+					hung.Store(1) // genuinely waited on a never-completed call
+					return
+				}
+			}
+		}()
+	}
+
+	for range 500 {
+		attemptCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := hub.SubmitCoalesced(attemptCtx, Ref{Key: "contended"}, "v1", func(_ context.Context) ([]byte, error) {
+			return nil, nil
+		})
+		cancel()
+		if !errors.Is(err, ErrCapacityExceeded) {
+			close(blocker)
+			<-done
+			joinerWG.Wait()
+			t.Fatalf("queue-full path must reject with ErrCapacityExceeded, got %v", err)
+		}
+	}
+
+	close(blocker)
+	<-done
+	joinerWG.Wait()
+	if hung.Load() != 0 {
+		t.Fatal("joiner waited on a never-completed call: queue-full path must complete the call before returning")
+	}
 }
 
 func TestSpotJobPanicIsContained(t *testing.T) {

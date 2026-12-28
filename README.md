@@ -80,7 +80,7 @@ correlation ID global.
 | `hub.Prune(ctx, ref, targets...)` | Evaluasi retensi `MaxKeep`/`GraceTTL` per target terhadap module pemiliknya |
 | `hub.Relay(ctx, from, to)` | Pindahkan ciphertext `spa1` antar vault tanpa membuka enclave (zero-plaintext) |
 | `hub.Refresh(ctx, ref)` | Paksa re-fetch ciphertext & perbarui cache |
-| `hub.Rewrap(ctx, ref, opts)` | Rotasi kunci master envelope (`primary` + `retired[]`) tanpa mengubah nilai secret |
+| `hub.Rewrap(ctx, ref, opts)` | Rotasi kunci master envelope (`primary` + `retired[]`): envelope ter-enkripsi-ulang ditulis kembali ke vault sebagai versi baru (nilai secret tidak berubah) sebelum kunci baru dipromosikan; kegagalan tulis backend membatalkan transisi tanpa mengubah state |
 | `hub.Subscribe(ref, fn)` | Event metadata-only saat rotasi terjadi |
 
 ## Struktur repository

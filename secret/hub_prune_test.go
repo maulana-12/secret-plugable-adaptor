@@ -411,8 +411,16 @@ func TestPruneEnforcesModuleLifecyclePolicyAndAudits(t *testing.T) {
 	if got := rv.versionCount(ref.Key); got != 1 {
 		t.Fatalf("remaining count = %d, want 1", got)
 	}
-	if ring.Len() != 2 {
-		t.Fatalf("audit events = %d, want 2", ring.Len())
+	// Registry/config events (register, register-op, set-default) are audited
+	// too since the 2026-12-28 audit; assert on prune events specifically.
+	pruneEvents := 0
+	for _, ev := range ring.Events() {
+		if ev.Action == AuditActionPrune && ev.Outcome == AuditOutcomeSuccess && ev.Ref == ref.Key {
+			pruneEvents++
+		}
+	}
+	if pruneEvents != 2 {
+		t.Fatalf("prune audit events = %d, want 2", pruneEvents)
 	}
 }
 

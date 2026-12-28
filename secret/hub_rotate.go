@@ -459,6 +459,7 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *
 			exists, existErr := h.hasExistingSecret(ctx, targetRef, wt.name, wt.adaptor)
 			if existErr != nil {
 				putErrs = append(putErrs, existErr)
+				h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, sealedKeyID, AuditOutcomeFailure, existErr))
 				continue
 			}
 			isInitial = !exists
@@ -467,6 +468,7 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *
 		putBuf, err := NewBuffer(append([]byte(nil), sealedBlob...))
 		if err != nil {
 			putErrs = append(putErrs, fmt.Errorf("secret: %s: lock outbound: %w", formatRef(targetRef), err))
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, sealedKeyID, AuditOutcomeFailure, err))
 			continue
 		}
 
@@ -475,14 +477,18 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *
 		_ = putBuf.Destroy()
 		if writeErr != nil {
 			putErrs = append(putErrs, writeErr)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, sealedKeyID, AuditOutcomeFailure, writeErr))
 			continue
 		}
 
 		if err := h.cache.replace(targetRef, newVersion, sealedKeyID, sealedBlob); err != nil {
 			putErrs = append(putErrs, fmt.Errorf("secret: %s: cache update: %w", formatRef(targetRef), err))
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, targetRef, sealedKeyID, AuditOutcomeFailure, err))
 			continue
 		}
 		h.trackRef(wt.name, targetRef.Key)
+
+		h.RecordAudit(ctx, NewAuditEvent(AuditActionRotate, Ref{Adaptor: targetRef.Adaptor, Key: targetRef.Key, Version: newVersion}, sealedKeyID, AuditOutcomeSuccess, nil))
 
 		h.dispatchEvent(Event{
 			Ref:        targetRef,
@@ -493,6 +499,7 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *
 
 		if err := h.enforceRetention(ctx, targetRef, wt.name); err != nil {
 			putErrs = append(putErrs, err)
+			h.RecordAudit(ctx, NewAuditEvent(AuditActionPrune, targetRef, sealedKeyID, AuditOutcomeFailure, err))
 		}
 	}
 
@@ -504,19 +511,26 @@ func (h *Hub) rotate(ctx context.Context, ref Ref, gen Generator, forceInitial *
 // AAD binds strictly to the logical secret Key, from.Key and to.Key must
 // match; cross-key transplants fail closed. Relaying into a Ref owned by
 // a different registered module also fails closed with ErrDuplicateModuleRef.
-func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
-	if err := ctx.Err(); err != nil {
+// Every relay attempt is recorded on the audit trail (AuditActionRelay).
+func (h *Hub) Relay(ctx context.Context, from, to Ref) (err error) {
+	auditRef, auditKeyID := to, ""
+	defer func() {
+		h.RecordAudit(ctx, NewAuditEvent(AuditActionRelay, auditRef, auditKeyID, AuditOutcomeSuccess, err))
+	}()
+
+	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err := h.closedErr(); err != nil {
+	if err = h.closedErr(); err != nil {
 		return err
 	}
 
-	srcKey, err := envelope.CanonicalKey(from.Key)
+	var srcKey, dstKey string
+	srcKey, err = envelope.CanonicalKey(from.Key)
 	if err != nil {
 		return fmt.Errorf("secret: relay source key: %w", err)
 	}
-	dstKey, err := envelope.CanonicalKey(to.Key)
+	dstKey, err = envelope.CanonicalKey(to.Key)
 	if err != nil {
 		return fmt.Errorf("secret: relay destination key: %w", err)
 	}
@@ -524,11 +538,12 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 		return fmt.Errorf("%w: relay cannot transplant key %q to %q", ErrAADVerifyFailed, srcKey, dstKey)
 	}
 
-	srcAdaptor, err := h.reg.resolve(from)
+	var srcAdaptor, dstAdaptor Adaptor
+	srcAdaptor, err = h.reg.resolve(from)
 	if err != nil {
 		return err
 	}
-	dstAdaptor, err := h.reg.resolve(to)
+	dstAdaptor, err = h.reg.resolve(to)
 	if err != nil {
 		return err
 	}
@@ -544,6 +559,7 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 		Key:     dstKey,
 		Version: to.Version,
 	}
+	auditRef = resolvedTo
 
 	if dstOwner, dstOwned := h.reg.resolveOpByRef(Ref{Adaptor: dstName, Key: dstKey}); dstOwned {
 		srcOwner, srcOwned := h.reg.resolveOpByRef(Ref{Adaptor: srcAdaptor.Name(), Key: srcKey})
@@ -568,32 +584,37 @@ func (h *Hub) Relay(ctx context.Context, from, to Ref) error {
 	}
 	h.trackRef(srcAdaptor.Name(), srcKey)
 
-	hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
+	var hdr envelope.Header
+	hdr, err = envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
 	if err != nil {
 		return fmt.Errorf("secret: %s: %w", formatRef(resolvedFrom), translateEnvelopeError(err))
 	}
+	auditKeyID = hdr.KeyID
 
-	exists, existErr := h.hasExistingSecret(ctx, resolvedTo, dstName, dstAdaptor)
-	if existErr != nil {
-		return existErr
+	var exists bool
+	exists, err = h.hasExistingSecret(ctx, resolvedTo, dstName, dstAdaptor)
+	if err != nil {
+		return err
 	}
 
-	putBuf, err := NewBuffer(append([]byte(nil), blob...))
+	var putBuf *Buffer
+	putBuf, err = NewBuffer(append([]byte(nil), blob...))
 	if err != nil {
 		return fmt.Errorf("secret: %s: lock relay payload: %w", formatRef(resolvedTo), err)
 	}
-	newVersion, writeErr := h.writeSealed(ctx, resolvedTo, dstName, dstAdaptor, putBuf, !exists)
+	var newVersion string
+	newVersion, err = h.writeSealed(ctx, resolvedTo, dstName, dstAdaptor, putBuf, !exists)
 	_ = putBuf.Destroy()
-	if writeErr != nil {
-		return writeErr
+	if err != nil {
+		return err
 	}
 
-	if err := h.cache.replace(resolvedTo, newVersion, hdr.KeyID, blob); err != nil {
+	if err = h.cache.replace(resolvedTo, newVersion, hdr.KeyID, blob); err != nil {
 		return fmt.Errorf("secret: %s: cache update: %w", formatRef(resolvedTo), err)
 	}
 	h.trackRef(dstName, resolvedTo.Key)
 
-	if err := h.enforceRetention(ctx, Ref{Adaptor: dstName, Key: dstKey}, dstName); err != nil {
+	if err = h.enforceRetention(ctx, Ref{Adaptor: dstName, Key: dstKey}, dstName); err != nil {
 		return err
 	}
 	return nil

@@ -55,10 +55,6 @@ func (s *Spot) Bytes() uint64 {
 	return s.lease.Bytes()
 }
 
-// hubSpotPools attaches a lazily-created spot pool to each hub without
-// touching the Hub struct.
-var hubSpotPools sync.Map // *Hub -> *spotPool
-
 // spotPool wraps the capacity admission ledger with the bounded worker
 // pool (min(4, NumCPU)) and per-ref+version request coalescing.
 type spotPool struct {
@@ -129,17 +125,9 @@ func staticCapacityStats(ctx context.Context) (capacity.Stats, error) {
 	}, nil
 }
 
-// spotPoolFor returns (and lazily builds) the hub's spot pool.
-func (h *Hub) spotPoolFor() (*spotPool, error) {
-	if existing, ok := hubSpotPools.Load(h); ok {
-		pool := existing.(*spotPool)
-		pool.start.Do(func() {
-			for i := 0; i < pool.workers; i++ {
-				go pool.worker()
-			}
-		})
-		return pool, nil
-	}
+// newSpotPool builds the capacity admission ledger and the bounded worker
+// pool (min(4, NumCPU)).
+func newSpotPool() (*spotPool, error) {
 	monitorCfg := capacity.MonitorConfig{}
 	if locked.BestEffortEnabled() {
 		// Best-effort darwin testing mode: procfs MemAvailable does not exist
@@ -165,18 +153,35 @@ func (h *Hub) spotPoolFor() (*spotPool, error) {
 	if workers < 1 {
 		workers = 1
 	}
-	p := &spotPool{
+	return &spotPool{
 		ledger:  ledger,
 		queue:   make(chan *spotJob, capacity.DefaultMaxQueueDepth),
 		workers: workers,
 		closed:  make(chan struct{}),
-	}
-	actual, _ := hubSpotPools.LoadOrStore(h, p)
-	pool := actual.(*spotPool)
-	if h.isClosed() {
-		h.closeSpotPool()
+	}, nil
+}
+
+// spotPoolFor returns (and lazily builds) the hub's spot pool. The pool
+// lives on the Hub itself so a hub abandoned without Close can still be
+// garbage-collected together with its workers (audit 2026-12-28: a global
+// registry keyed by *Hub retained such hubs and their goroutines forever).
+func (h *Hub) spotPoolFor() (*spotPool, error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return nil, ErrHubClosed
 	}
+	if h.spot == nil {
+		pool, err := newSpotPool()
+		if err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+		h.spot = pool
+	}
+	pool := h.spot
+	h.mu.Unlock()
+
 	pool.start.Do(func() {
 		for i := 0; i < pool.workers; i++ {
 			go pool.worker()
@@ -185,11 +190,25 @@ func (h *Hub) spotPoolFor() (*spotPool, error) {
 	return pool, nil
 }
 
-// closeSpotPool tears down and detaches the hub's spot pool if present.
+// closeSpotPool tears down the hub's spot pool if present.
 func (h *Hub) closeSpotPool() {
-	if existing, ok := hubSpotPools.LoadAndDelete(h); ok {
-		existing.(*spotPool).close()
+	h.mu.Lock()
+	pool := h.spot
+	h.spot = nil
+	h.mu.Unlock()
+	if pool != nil {
+		pool.close()
 	}
+}
+
+// rejectOwner deregisters the owner's call and completes it with err so
+// concurrent joiners that already loaded the call observe the same failure
+// instead of waiting on a done channel that never closes (audit 2026-12-28
+// P0-2). Returns err unchanged.
+func (p *spotPool) rejectOwner(call *spotCall, err error) error {
+	p.inflight.Delete(call.key)
+	call.complete(nil, err)
+	return err
 }
 
 // worker drains the pool queue with panic isolation: a panicking job
@@ -234,6 +253,7 @@ func mapSpotPriority(p SpotPriority) capacity.Priority {
 // Claim reserves locked RAM, blocking in priority order (with
 // anti-starvation aging) until a grant, the deadline, or ctx expiry.
 // Capacity denials surface as errors.Is(err, ErrCapacityExceeded).
+// Grants and denials are recorded on the audit trail (AuditActionSpotClaim).
 func (h *Hub) Claim(ctx context.Context, req SpotRequest) (*Spot, error) {
 	if err := h.closedErr(); err != nil {
 		return nil, err
@@ -248,14 +268,17 @@ func (h *Hub) Claim(ctx context.Context, req SpotRequest) (*Spot, error) {
 		Deadline: req.Deadline,
 	})
 	if err != nil {
+		h.RecordAudit(ctx, NewAuditEvent(AuditActionSpotClaim, Ref{}, "", AuditOutcomeFailure, err))
 		return nil, translateCapacityError(err)
 	}
+	h.RecordAudit(ctx, NewAuditEvent(AuditActionSpotClaim, Ref{}, "", AuditOutcomeSuccess, nil))
 	return &Spot{lease: lease}, nil
 }
 
 // TryClaim is the fail-fast variant: it never queues. Capacity
 // exhaustion, high-CPU background pauses, and earlier waiters surface
-// as errors.Is(err, ErrCapacityExceeded).
+// as errors.Is(err, ErrCapacityExceeded). Grants and denials are
+// recorded on the audit trail (AuditActionSpotClaim).
 func (h *Hub) TryClaim(ctx context.Context, req SpotRequest) (*Spot, error) {
 	if err := h.closedErr(); err != nil {
 		return nil, err
@@ -270,8 +293,10 @@ func (h *Hub) TryClaim(ctx context.Context, req SpotRequest) (*Spot, error) {
 		Deadline: req.Deadline,
 	})
 	if err != nil {
+		h.RecordAudit(ctx, NewAuditEvent(AuditActionSpotClaim, Ref{}, "", AuditOutcomeFailure, err))
 		return nil, translateCapacityError(err)
 	}
+	h.RecordAudit(ctx, NewAuditEvent(AuditActionSpotClaim, Ref{}, "", AuditOutcomeSuccess, nil))
 	return &Spot{lease: lease}, nil
 }
 
@@ -305,12 +330,17 @@ func (h *Hub) SubmitCoalesced(ctx context.Context, ref Ref, version string, fn f
 		}
 		select {
 		case <-p.closed:
-			p.inflight.Delete(key)
-			return nil, ErrHubClosed
+			// Deregister and complete the call so joiners that already
+			// loaded it fail with ErrHubClosed instead of hanging.
+			return nil, p.rejectOwner(call, ErrHubClosed)
 		case p.queue <- &spotJob{call: call, ctx: ctx}:
 		default:
-			p.inflight.Delete(key)
-			return nil, fmt.Errorf("%w: spot queue full", ErrCapacityExceeded)
+			// Queue full: deregister and complete the call BEFORE returning
+			// so concurrent joiners that already loaded it receive the same
+			// backpressure error instead of hanging until their ctx expires
+			// (audit 2026-12-28 P0-2: the joiner wait had no escape path on
+			// this branch).
+			return nil, p.rejectOwner(call, fmt.Errorf("%w: spot queue full", ErrCapacityExceeded))
 		}
 		return call.wait(ctx, p.closed)
 	}

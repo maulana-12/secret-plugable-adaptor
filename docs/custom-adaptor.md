@@ -250,7 +250,7 @@ testing lokal di macOS saja tersedia escape hatch eksplisit
 | `hub.Prune(ctx, ref, targets...)` | enforce `LifecyclePolicy` module pemilik per target | `VersionStore` pada target |
 | `hub.Relay(ctx, from, to)` | pindah ciphertext `spa1` antar vault, zero-plaintext (key sama; destinasi milik module lain ditolak) | `Adaptor` |
 | `hub.Refresh(ctx, ref)` | paksa re-pull + update cache | `Adaptor` |
-| `hub.Rewrap(ctx, ref, opts)` | rotasi kunci master envelope (`primary` + `retired[]`) | `Adaptor` |
+| `hub.Rewrap(ctx, ref, opts)` | rotasi kunci master envelope (`primary` + `retired[]`): envelope ter-enkripsi-ulang ditulis kembali ke vault sebagai versi baru (nilai secret tidak berubah) sebelum kunci baru dipromosikan; kegagalan tulis backend = fail-closed tanpa perubahan state | `Adaptor` |
 | `hub.Subscribe(ref, fn)` | langganan Event metadata-only | — |
 
 ### Sentinel errors (`errors.Is`)

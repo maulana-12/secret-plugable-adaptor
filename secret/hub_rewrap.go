@@ -113,44 +113,72 @@ func (h *Hub) ensureKeyRing(ctx context.Context) (*keyRing, error) {
 	return h.ring, nil
 }
 
-// Rewrap performs the 3-phase envelope key re-encryption for ref:
-//  1. Dual-read: ensure old key remains readable in the keyring while new key
-//     is installed as primary.
-//  2. Reencrypt: read existing ciphertext envelope (cache or backend Get), open
-//     in locked RAM, and re-seal under the new primary key (AAD = ref.Key).
-//  3. Retire: retire the old key according to policy (immediate wipe or
-//     duration window) and purge any expired retired keys without touching
-//     backend secret values.
-func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
-	if err := ctx.Err(); err != nil {
+// Rewrap performs the envelope key re-encryption for ref:
+//  1. Dual-read: open the existing envelope through the keyring so both the
+//     primary and non-expired retired keys can resolve it.
+//  2. Reencrypt: re-seal the plaintext under the NEW key inside locked RAM.
+//  3. Persist: write the re-encrypted envelope back to the backend via Put
+//     (initial creation) or Rotate (new version, same secret value) BEFORE
+//     promoting the new key. A backend write failure returns an error and
+//     leaves the old key primary and the backend/cache untouched: the secret
+//     stays readable (fail-closed durability).
+//  4. Retire: promote the new primary key per policy (immediate wipe or
+//     bounded duration window for the old key), update the cache, purge
+//     expired retired keys, and enforce the owning module's retention.
+//
+// The secret VALUE never changes: rewrap only re-encrypts the same plaintext
+// under a new envelope master key. Rewraps are serialized per hub, and every
+// attempt is recorded on the audit trail (AuditActionRewrap). The per-hub
+// serialization lock is held while calling the backend adaptor: an adaptor
+// implementation that calls back into hub.Rewrap deadlocks.
+func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) (err error) {
+	auditRef, auditKeyID := ref, ""
+	defer func() {
+		ev := NewAuditEvent(AuditActionRewrap, auditRef, auditKeyID, AuditOutcomeSuccess, err)
+		h.RecordAudit(ctx, ev)
+	}()
+
+	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err := h.closedErr(); err != nil {
+	if err = h.closedErr(); err != nil {
 		return err
 	}
-	canonKey, err := envelope.CanonicalKey(ref.Key)
+	var canonKey string
+	canonKey, err = envelope.CanonicalKey(ref.Key)
 	if err != nil {
 		return fmt.Errorf("secret: rewrap key: %w", err)
 	}
 
-	targetKeyID, provider, policy, err := normalizeRewrapOptions(h, opts)
+	var targetKeyID string
+	var provider KeyProvider
+	var policy TransitionPolicy
+	targetKeyID, provider, policy, err = normalizeRewrapOptions(h, opts)
+	if err != nil {
+		return err
+	}
+	auditKeyID = targetKeyID
+
+	var adaptor Adaptor
+	adaptor, err = h.reg.resolve(ref)
 	if err != nil {
 		return err
 	}
 
-	adaptor, err := h.reg.resolve(ref)
+	var ring *keyRing
+	ring, err = h.ensureKeyRing(ctx)
 	if err != nil {
 		return err
 	}
 
-	ring, err := h.ensureKeyRing(ctx)
-	if err != nil {
-		return err
-	}
+	// Rewraps are rare administrative operations: serialize them per hub so
+	// two concurrent rewraps can never interleave keyring promotion and
+	// backend rewrites for the same ref.
+	h.rewrapMu.Lock()
+	defer h.rewrapMu.Unlock()
 
-	// Phase 1: Dual-read — load new primary key into locked RAM and promote it
-	// while retaining prior key in retired[] when policy requires transition.
-	newKeyBuf, err := provider.Load(ctx)
+	var newKeyBuf *Buffer
+	newKeyBuf, err = provider.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: load new key %q: %w", ErrKeyNotFound, targetKeyID, err)
 	}
@@ -164,6 +192,7 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 		Key:     canonKey,
 		Version: ref.Version,
 	}
+	auditRef = resolvedRef
 
 	// Fetch existing ciphertext envelope (cache hit first, then backend Get).
 	entry, hit := h.cache.get(resolvedRef)
@@ -180,53 +209,86 @@ func (h *Hub) Rewrap(ctx context.Context, ref Ref, opts RewrapOptions) error {
 		version = ref.Version
 	}
 
-	// Phase 2: Reencrypt — open existing envelope via keyring (dual-read across
-	// primary and non-expired retired keys), then seal under new primary key.
+	// Phase 1+2: dual-read open via the keyring, then seal under the NEW key
+	// directly — before any state mutation — so every failure below leaves
+	// the old key primary and the backend untouched.
 	resolver := func(keyID string) (*locked.Buffer, error) {
 		return ring.resolveForOpen(keyID)
 	}
-	plainLocked, err := envelope.Open(blob, canonKey, resolver, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
+	var plainLocked *locked.Buffer
+	plainLocked, err = envelope.Open(blob, canonKey, resolver, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
 	if err != nil {
 		return fmt.Errorf("secret: %s: open during rewrap: %w", formatRef(resolvedRef), translateEnvelopeError(err))
 	}
 	defer func() { _ = plainLocked.Destroy() }()
 
-	// Phase 1: promote the new primary key only AFTER the dual-read open
-	// above — immediate policies wipe the old key here, duration policies
-	// park it in the retired window.
-	if err := ring.setPrimary(targetKeyID, newKeyBuf, policy); err != nil {
+	newKeyLocked := newKeyBuf.unwrapLocked()
+	if newKeyLocked == nil {
 		_ = newKeyBuf.Destroy()
-		return err
+		return ErrBufferDestroyed
 	}
-
-	sealedKeyID, sealKey, err := ring.primaryClone()
-	if err != nil {
-		return fmt.Errorf("secret: %s: clone primary key during rewrap: %w", formatRef(resolvedRef), err)
-	}
-	defer func() { _ = sealKey.Destroy() }()
-
-	rewrappedBlob, err := envelope.Seal(
+	var rewrappedBlob []byte
+	rewrappedBlob, err = envelope.Seal(
 		plainLocked,
 		canonKey,
-		sealedKeyID,
-		sealKey,
+		targetKeyID,
+		newKeyLocked,
 		envelope.WithMaxPayloadSize(h.cfg.maxPayload),
 	)
 	if err != nil {
+		_ = newKeyBuf.Destroy()
 		return fmt.Errorf("secret: %s: seal during rewrap: %w", formatRef(resolvedRef), translateEnvelopeError(err))
 	}
 
-	if err := h.cache.replace(resolvedRef, version, sealedKeyID, rewrappedBlob); err != nil {
+	// Phase 3: persist the re-encrypted envelope BEFORE promoting the new
+	// key. The value is unchanged; the backend gains a version whose latest
+	// entry opens with the new primary even after the transition window
+	// expires (audit 2026-12-28 P0-1: rewrap previously only replaced the
+	// TTL-bounded cache copy, so the value became unreadable once the old
+	// key was retired).
+	var exists bool
+	exists, err = h.hasExistingSecret(ctx, resolvedRef, adaptor.Name(), adaptor)
+	if err != nil {
+		_ = newKeyBuf.Destroy()
+		return err
+	}
+	var putBuf *Buffer
+	putBuf, err = NewBuffer(append([]byte(nil), rewrappedBlob...))
+	if err != nil {
+		_ = newKeyBuf.Destroy()
+		return fmt.Errorf("secret: %s: lock rewrap payload: %w", formatRef(resolvedRef), err)
+	}
+	var newVersion string
+	newVersion, err = h.writeSealed(ctx, resolvedRef, adaptor.Name(), adaptor, putBuf, !exists)
+	_ = putBuf.Destroy()
+	if err != nil {
+		_ = newKeyBuf.Destroy()
+		return fmt.Errorf("secret: %s: persist rewrapped envelope: %w", formatRef(resolvedRef), err)
+	}
+	if newVersion == "" {
+		newVersion = version
+	}
+
+	// Phase 4: promote the new primary key (parks or wipes the old key per
+	// policy), update the cache, then retire per RetireOldKey.
+	if err = ring.setPrimary(targetKeyID, newKeyBuf, policy); err != nil {
+		_ = newKeyBuf.Destroy()
+		return err
+	}
+	if err = h.cache.replace(resolvedRef, newVersion, targetKeyID, rewrappedBlob); err != nil {
 		return fmt.Errorf("secret: %s: cache replace after rewrap: %w", formatRef(resolvedRef), err)
 	}
 	h.trackRef(adaptor.Name(), resolvedRef.Key)
 
-	// Phase 3: Retire & wipe expired keys.
 	if (opts.RetireOldKey || policy.Mode == TransitionImmediate) && prevKeyID != "" && prevKeyID != targetKeyID {
-		if err := ring.retireKey(prevKeyID, policy); err != nil {
+		if err = ring.retireKey(prevKeyID, policy); err != nil {
 			return fmt.Errorf("secret: %s: retire key %q: %w", formatRef(resolvedRef), prevKeyID, err)
 		}
 	}
 	ring.purgeExpired()
+
+	if err = h.enforceRetention(ctx, Ref{Adaptor: adaptor.Name(), Key: canonKey}, adaptor.Name()); err != nil {
+		return err
+	}
 	return nil
 }

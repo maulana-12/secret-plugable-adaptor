@@ -26,8 +26,9 @@ type subscription struct {
 }
 
 // matches reports whether the subscription covers the event's ref: the
-// key must be equal, and an empty subscription adaptor matches any (i.e.
-// the default) adaptor.
+// key must be equal, and an empty subscription adaptor matches events
+// from any adaptor carrying that key (an empty event adaptor means the
+// event was resolved via the hub default).
 func (s subscription) matches(evRef Ref) bool {
 	if s.ref.Key != evRef.Key {
 		return false
@@ -46,6 +47,15 @@ type Hub struct {
 	cache  *ciphertextCache
 	cfg    hubConfig
 	closed bool
+
+	// spot is the lazily-created spot worker pool used by Claim/TryClaim/
+	// SubmitCoalesced. nil until first use; guarded by mu.
+	spot *spotPool
+
+	// rewrapMu serializes Rewrap executions per hub: rewraps are rare
+	// administrative operations, and interleaving keyring promotion with
+	// backend rewrites for the same ref must never happen.
+	rewrapMu sync.Mutex
 
 	// ring is the lazily-initialized locked keyring used by Rewrap
 	// (dual-read across old and new envelope keys).
@@ -96,21 +106,41 @@ func (h *Hub) closedErr() error {
 }
 
 // Register stores a vault adaptor; duplicate names are rejected.
+// Registration attempts are recorded on the audit trail.
 func (h *Hub) Register(a Adaptor) error {
 	if err := h.closedErr(); err != nil {
 		return err
 	}
-	return h.reg.register(a)
+	err := h.reg.register(a)
+	evRef := Ref{}
+	if a != nil {
+		evRef = Ref{Adaptor: a.Name()}
+	}
+	h.RecordAudit(context.Background(), NewAuditEvent(AuditActionRegister, evRef, "", AuditOutcomeSuccess, err))
+	return err
 }
 
 // RegisterOp validates and stores a module adaptor along with its unique
 // Ref, mandatory SecretSpec, and mandatory LifecyclePolicy. It returns an
 // exclusive OpRunner bound permanently to that module and its Ref.
+// Registration attempts are recorded on the audit trail.
 func (h *Hub) RegisterOp(o OpAdaptor) (OpRunner, error) {
 	if err := h.closedErr(); err != nil {
 		return nil, err
 	}
 	entry, err := h.reg.registerOp(o)
+	evRef := Ref{}
+	evOp := ""
+	if o != nil {
+		evOp = o.Name()
+	}
+	if err == nil {
+		evRef = entry.ref
+		evOp = entry.name
+	}
+	ev := NewAuditEvent(AuditActionRegisterOp, evRef, "", AuditOutcomeSuccess, err)
+	ev.Op = evOp
+	h.RecordAudit(context.Background(), ev)
 	if err != nil {
 		return nil, err
 	}
@@ -118,12 +148,14 @@ func (h *Hub) RegisterOp(o OpAdaptor) (OpRunner, error) {
 }
 
 // SetDefault marks a registered adaptor as the default for Refs that do
-// not name one.
+// not name one. Attempts are recorded on the audit trail.
 func (h *Hub) SetDefault(name string) error {
 	if err := h.closedErr(); err != nil {
 		return err
 	}
-	return h.reg.setDefault(name)
+	err := h.reg.setDefault(name)
+	h.RecordAudit(context.Background(), NewAuditEvent(AuditActionSetDefault, Ref{Adaptor: name}, "", AuditOutcomeSuccess, err))
+	return err
 }
 
 // Default reports the configured default adaptor name.
@@ -134,7 +166,8 @@ func (h *Hub) Default() string {
 // execOpCall executes one single-use OpCall for the named module adaptor,
 // opening its exclusive Ref inside locked RAM, invoking Run, wiping the
 // plaintext buffer in defer (including on panic), and committing the
-// result exclusively into call.
+// result exclusively into call. Every execution is recorded on the audit
+// trail (AuditActionExecute) without ever carrying secret values.
 func (h *Hub) execOpCall(opName string, call *OpCall) error {
 	if call == nil {
 		return fmt.Errorf("secret: nil op call")
@@ -143,10 +176,24 @@ func (h *Hub) execOpCall(opName string, call *OpCall) error {
 		return ErrCallAlreadyExecuted
 	}
 
-	var outRes OpResult
-	var outErr error
+	var (
+		outRes    OpResult
+		outErr    error
+		outRef    Ref
+		outKeyID  string
+		committed bool
+	)
 	defer func() {
+		if outErr == nil && !committed {
+			// Panic between commit points: surface and audit as failure,
+			// never as success (WatchResult would otherwise observe an
+			// empty success).
+			outErr = fmt.Errorf("secret: op %q panicked", opName)
+		}
 		call.finish(outRes, outErr)
+		ev := NewAuditEvent(AuditActionExecute, outRef, outKeyID, AuditOutcomeSuccess, outErr)
+		ev.Op = opName
+		h.RecordAudit(call.ctx, ev)
 	}()
 
 	if err := call.ctx.Err(); err != nil {
@@ -172,6 +219,7 @@ func (h *Hub) execOpCall(opName string, call *OpCall) error {
 	// Normalize cache keys to the resolved adaptor name so empty-adaptor
 	// modules and Rotate/RotateNotify/Relay always share one cache entry.
 	cacheRef := Ref{Adaptor: adaptor.Name(), Key: ref.Key, Version: ref.Version}
+	outRef = cacheRef
 
 	cached, hit := h.cache.get(cacheRef)
 	var blob []byte
@@ -200,6 +248,7 @@ func (h *Hub) execOpCall(opName string, call *OpCall) error {
 		outErr = err
 		return outErr
 	}
+	outKeyID = keyID
 	defer func() { _ = plain.Destroy() }() // panic-safe wipe
 
 	if !hit {
@@ -224,6 +273,7 @@ func (h *Hub) execOpCall(opName string, call *OpCall) error {
 		SecretVersion: version,
 		Out:           safeOut,
 	}
+	committed = true
 	return nil
 }
 
@@ -324,37 +374,49 @@ func (h *Hub) loadMasterLocked(keyID string) (*locked.Buffer, error) {
 // Refresh forces a re-pull of ref: the cache entry is invalidated, the
 // backend is queried, and the fresh ciphertext replaces the entry.
 // changed reports whether the value differs from what was cached before
-// (false when nothing was cached).
-func (h *Hub) Refresh(ctx context.Context, ref Ref) (bool, error) {
-	if err := ctx.Err(); err != nil {
+// (false when nothing was cached). Every refresh is recorded on the
+// audit trail (AuditActionRefresh).
+func (h *Hub) Refresh(ctx context.Context, ref Ref) (changed bool, err error) {
+	auditRef, auditKeyID := ref, ""
+	defer func() {
+		h.RecordAudit(ctx, NewAuditEvent(AuditActionRefresh, auditRef, auditKeyID, AuditOutcomeSuccess, err))
+	}()
+
+	if err = ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := h.closedErr(); err != nil {
+	if err = h.closedErr(); err != nil {
 		return false, err
 	}
 
-	adaptor, err := h.reg.resolve(ref)
+	var adaptor Adaptor
+	adaptor, err = h.reg.resolve(ref)
 	if err != nil {
 		return false, err
 	}
-	canonKey, err := envelope.CanonicalKey(ref.Key)
+	var canonKey string
+	canonKey, err = envelope.CanonicalKey(ref.Key)
 	if err != nil {
 		return false, fmt.Errorf("secret: refresh key: %w", err)
 	}
 	cacheRef := Ref{Adaptor: adaptor.Name(), Key: canonKey, Version: ref.Version}
+	auditRef = cacheRef
 
 	oldEntry, hadOld := h.cache.get(cacheRef)
 	h.cache.invalidate(cacheRef)
 
-	blob, err := adaptor.Get(ctx, cacheRef)
+	var blob []byte
+	blob, err = adaptor.Get(ctx, cacheRef)
 	if err != nil {
 		return false, fmt.Errorf("secret: %s: adaptor %q Get: %w", formatRef(cacheRef), adaptor.Name(), err)
 	}
 
-	hdr, err := envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
+	var hdr envelope.Header
+	hdr, err = envelope.ParseHeader(blob, envelope.WithMaxPayloadSize(h.cfg.maxPayload))
 	if err != nil {
 		return false, fmt.Errorf("secret: %s: %w", formatRef(cacheRef), translateEnvelopeError(err))
 	}
+	auditKeyID = hdr.KeyID
 	version := cacheRef.Version
 	if version == "" {
 		if cs, ok := h.reg.capabilitiesFor(adaptor.Name()); ok && cs.versionStore != nil {
@@ -363,12 +425,12 @@ func (h *Hub) Refresh(ctx context.Context, ref Ref) (bool, error) {
 			}
 		}
 	}
-	if err := h.cache.put(cacheRef, version, hdr.KeyID, blob); err != nil {
+	if err = h.cache.put(cacheRef, version, hdr.KeyID, blob); err != nil {
 		return false, fmt.Errorf("secret: %s: cache: %w", formatRef(cacheRef), err)
 	}
 	h.trackRef(adaptor.Name(), cacheRef.Key)
 
-	changed := hadOld && !bytes.Equal(oldEntry.ciphertext, blob)
+	changed = hadOld && !bytes.Equal(oldEntry.ciphertext, blob)
 	return changed, nil
 }
 
@@ -444,9 +506,11 @@ func (h *Hub) isClosed() bool {
 
 // Close wipes cached ciphertext, drops subscribers, closes any locked keyring,
 // shuts down any spot worker pool, and fails all further use of the hub.
-// Safe to call multiple times.
+// Safe to call multiple times; the first close is recorded on the audit
+// trail (AuditActionClose).
 func (h *Hub) Close() error {
 	h.mu.Lock()
+	firstClose := !h.closed
 	h.closed = true
 	ring := h.ring
 	h.ring = nil
@@ -469,10 +533,15 @@ func (h *Hub) Close() error {
 
 	h.cache.clear()
 	h.closeSpotPool()
+
+	var closeErr error
 	if ring != nil {
-		return ring.close()
+		closeErr = ring.close()
 	}
-	return nil
+	if firstClose {
+		h.RecordAudit(context.Background(), NewAuditEvent(AuditActionClose, Ref{}, "", AuditOutcomeSuccess, closeErr))
+	}
+	return closeErr
 }
 
 // runOp invokes the module adaptor, converting panics into static errors
